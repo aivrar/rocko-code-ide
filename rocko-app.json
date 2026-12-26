@@ -1,0 +1,1666 @@
+{
+  "schema_version": 1,
+  "app_id": "rocko-code-ide",
+  "name": "Rocko Code IDE",
+  "version": "0.1.0",
+  "description": "VS Code-inspired co-driven codebase workspace for humans and Agent Rocko orchestrators and workers, with optional Stage 2 OpenVSCode Power Pack status.",
+  "tier": 2,
+  "uses_rocko_components": [],
+  "isolate_from_shared": true,
+  "python": {
+    "version": "3.14.7",
+    "entrypoint": "src/main.py",
+    "requirements": [],
+    "allow_source_builds": false
+  },
+  "resources": {
+    "gpu": false,
+    "min_vram_mb": 0,
+    "max_timeout_seconds": 600
+  },
+  "ui": {
+    "entrypoint": "ui/index.html"
+  },
+  "tools": [
+    {
+      "name": "workspace_list",
+      "description": "List saved workspaces, active workspace, recent files, and allowed roots.",
+      "handler": "python",
+      "permissions": [
+        "data.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "workspaces": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "workspace_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "active": {
+                  "type": "boolean"
+                },
+                "last_opened_at": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "active_workspace": {
+            "type": "object",
+            "properties": {
+              "workspace_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "active": {
+                "type": "boolean"
+              },
+              "last_opened_at": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          },
+          "recent_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowed_roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "workspace_open",
+      "description": "Register, validate, and activate a workspace directory inside allowed roots.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "workspace": {
+            "type": "object",
+            "properties": {
+              "workspace_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "active": {
+                "type": "boolean"
+              },
+              "last_opened_at": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "tree_list",
+      "description": "Bounded directory tree listing inside the active workspace.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "include_hidden": {
+            "type": "boolean"
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "workspace_path": {
+            "type": "string"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "rel_path": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "file",
+                    "dir"
+                  ]
+                },
+                "is_dir": {
+                  "type": "boolean"
+                },
+                "size_bytes": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "total": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "file_read",
+      "description": "Read a UTF-8 text file in the active workspace with SHA-256 and co-drive tab tracking.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "rel_path"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "line_count": {
+            "type": "integer"
+          },
+          "size_bytes": {
+            "type": "integer"
+          },
+          "language": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "file_write",
+      "description": "Atomically create or overwrite a UTF-8 file with optional expected_sha256 concurrency check.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.read",
+        "workspace.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 2000000
+          },
+          "expected_sha256": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "create_parents": {
+            "type": "boolean"
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "rel_path",
+          "content"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "previous_sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "type": "integer"
+          },
+          "line_count": {
+            "type": "integer"
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "diff": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "file_patch",
+      "description": "Apply a surgical exact-target or 1-indexed line-range patch guarded by expected_sha256.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.read",
+        "workspace.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "expected_sha256": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "replacement": {
+            "type": "string",
+            "maxLength": 2000000
+          },
+          "target": {
+            "type": "string",
+            "maxLength": 500000
+          },
+          "occurrence": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000
+          },
+          "replace_all": {
+            "type": "boolean"
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "rel_path",
+          "expected_sha256",
+          "replacement"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "previous_sha256": {
+            "type": "string"
+          },
+          "replacements": {
+            "type": "integer"
+          },
+          "size_bytes": {
+            "type": "integer"
+          },
+          "line_count": {
+            "type": "integer"
+          },
+          "diff": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "file_manage",
+      "description": "Create a file or directory, rename, or delete a path safely within the active workspace.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.read",
+        "workspace.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "create_file",
+              "create_dir",
+              "rename",
+              "delete"
+            ]
+          },
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "new_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "rel_path"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "action": {
+            "type": "string"
+          },
+          "rel_path": {
+            "type": "string"
+          },
+          "new_path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "code_search",
+      "description": "Bounded literal or regex search across the active workspace using ripgrep or a Python fallback.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "glob": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "max_results": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "query"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "query": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string",
+            "enum": [
+              "rg",
+              "python"
+            ]
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "file": {
+                  "type": "string"
+                },
+                "line": {
+                  "type": "integer"
+                },
+                "col": {
+                  "type": "integer"
+                },
+                "preview": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "total": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "git_status",
+      "description": "Inspect branch, ahead/behind, staged/unstaged/untracked files, recent commits, and optional file diff.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "log_limit": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50
+          },
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "staged": {
+            "type": "boolean"
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "is_git_repo": {
+            "type": "boolean"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "ahead": {
+            "type": "integer"
+          },
+          "behind": {
+            "type": "integer"
+          },
+          "staged": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "unstaged": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "untracked": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "hash": {
+                  "type": "string"
+                },
+                "short_hash": {
+                  "type": "string"
+                },
+                "author": {
+                  "type": "string"
+                },
+                "date": {
+                  "type": "string"
+                },
+                "subject": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "diff": {
+            "type": "string"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "git_action",
+      "description": "Bounded local-only Git operations (stage, unstage, diff_file, discard_file). Never pushes or mutates remotes.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.read",
+        "workspace.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "stage",
+              "unstage",
+              "diff_file",
+              "discard_file"
+            ]
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "maxItems": 100
+          },
+          "staged": {
+            "type": "boolean"
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "paths"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "action": {
+            "type": "string"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "diff": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "diagnostics_check",
+      "description": "Syntax and lint checker for Python, JSON, and JS files in the active workspace.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "max_files": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "checked_files": {
+            "type": "integer"
+          },
+          "checked_tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "file": {
+                  "type": "string"
+                },
+                "line": {
+                  "type": "integer"
+                },
+                "col": {
+                  "type": "integer"
+                },
+                "severity": {
+                  "type": "string",
+                  "enum": [
+                    "error",
+                    "warning",
+                    "info"
+                  ]
+                },
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "error_count": {
+            "type": "integer"
+          },
+          "warning_count": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "command_run",
+      "description": "Bounded dev/test command runner inside the active workspace with allow-listed executables and no shell.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "preset": {
+            "type": "string",
+            "enum": [
+              "pytest",
+              "unittest",
+              "ruff",
+              "node_test",
+              "git_log",
+              "python_check",
+              "custom_safe"
+            ]
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "maxItems": 64
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 120
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "preset"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "preset": {
+            "type": "string"
+          },
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "timed_out": {
+            "type": "boolean"
+          },
+          "duration_ms": {
+            "type": "integer"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "tmp_dir": {
+            "type": "string"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "ide_session_state",
+      "description": "Read or update live shared co-drive IDE state guarded by expected_revision.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "get",
+              "focus_tab",
+              "close_tab",
+              "set_cursor",
+              "clear_activity"
+            ]
+          },
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "col": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "active_workspace": {
+            "type": "object",
+            "properties": {
+              "workspace_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "active": {
+                "type": "boolean"
+              },
+              "last_opened_at": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          },
+          "active_tab": {
+            "type": "string"
+          },
+          "open_tabs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "rel_path": {
+                  "type": "string"
+                },
+                "content_sha256": {
+                  "type": "string"
+                },
+                "cursor_line": {
+                  "type": "integer"
+                },
+                "cursor_col": {
+                  "type": "integer"
+                },
+                "last_actor": {
+                  "type": "string"
+                },
+                "updated_at": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "cursor": {
+            "type": "object",
+            "properties": {
+              "rel_path": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer"
+              },
+              "col": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          },
+          "recent_diffs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "rel_path": {
+                  "type": "string"
+                },
+                "actor": {
+                  "type": "string"
+                },
+                "action": {
+                  "type": "string"
+                },
+                "content_sha256": {
+                  "type": "string"
+                },
+                "diff": {
+                  "type": "string"
+                },
+                "ts": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "activity": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "actor": {
+                  "type": "string"
+                },
+                "action": {
+                  "type": "string"
+                },
+                "rel_path": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "diff": {
+                  "type": "string"
+                },
+                "ts": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "vscode_server_status",
+      "description": "Probe optional Stage 2 MIT OpenVSCode Server + Open VSX Power Pack status without auto-downloading.",
+      "handler": "python",
+      "permissions": [
+        "data.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "installed": {
+            "type": "boolean"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "install_dir": {
+            "type": "string"
+          },
+          "binary_path": {
+            "type": "string"
+          },
+          "node_available": {
+            "type": "boolean"
+          },
+          "node_version": {
+            "type": "string"
+          },
+          "extension_registry": {
+            "type": "string"
+          },
+          "license": {
+            "type": "string"
+          },
+          "auto_download": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          },
+          "setup_steps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sandbox_note": {
+            "type": "string"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer"
+              },
+              "current_revision": {
+                "type": "integer"
+              },
+              "current_sha256": {
+                "type": "string"
+              },
+              "diff_preview": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    }
+  ],
+  "permissions": [
+    "data.read",
+    "data.write",
+    "workspace.read",
+    "workspace.write"
+  ],
+  "source": {
+    "kind": "local"
+  }
+}

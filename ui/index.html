@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Rocko Code IDE</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-mode="regular">
+  <div id="app" class="ide-shell">
+    <!-- Top Title & Live Agent Co-Drive Bar -->
+    <header class="titlebar" role="banner">
+      <div class="titlebar-left">
+        <div class="brand-badge" title="Rocko Code IDE">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M5.5 3.5L1.5 8l4 4.5M10.5 3.5l4 4.5-4 4.5M9 2.5l-2 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="brand-title">Rocko Code IDE</span>
+        </div>
+        <button id="btn-quick-open" class="command-trigger" type="button" title="Quick Open File (Ctrl+P)">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <span id="header-workspace-label" class="command-trigger-label">No workspace open</span>
+          <kbd class="kbd-hint">Ctrl+P</kbd>
+        </button>
+      </div>
+
+      <div id="codrive-banner" class="codrive-banner" aria-live="polite">
+        <span id="codrive-pulse" class="pulse-dot pulse-idle" aria-hidden="true"></span>
+        <span id="codrive-actor-badge" class="actor-badge actor-system">co-drive</span>
+        <span id="codrive-banner-text" class="codrive-banner-text">Connecting to Agent Rocko workspace bridge...</span>
+        <button id="btn-codrive-inspect" class="banner-link hidden" type="button">Inspect</button>
+      </div>
+
+      <div class="titlebar-actions">
+        <button id="btn-toggle-sidebar" class="icon-btn active" type="button" title="Toggle Sidebar (Ctrl+B)" aria-label="Toggle Sidebar">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.3"/>
+            <path d="M5.5 2.5v11" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+        </button>
+        <button id="btn-toggle-drawer" class="icon-btn active" type="button" title="Toggle Bottom Panel (Ctrl+`)" aria-label="Toggle Bottom Panel">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.3"/>
+            <path d="M1.5 9.5h13" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+        </button>
+        <button id="btn-refresh-all" class="icon-btn" type="button" title="Sync Workspace &amp; Session" aria-label="Sync Workspace and Session">
+          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M13 8a5 5 0 1 1-1.4-3.5M13 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workbench Area -->
+    <div class="workbench">
+      <!-- Activity Bar -->
+      <nav class="activity-bar" aria-label="Workbench Views">
+        <button class="activity-btn active" data-view="explorer" type="button" title="Explorer" aria-label="Explorer">
+          <svg class="icon icon-lg" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2 3.5A1.5 1.5 0 0 1 3.5 2h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 5v7.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5V3.5z" fill="none" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+        </button>
+        <button class="activity-btn" data-view="search" type="button" title="Search (Ctrl+Shift+F)" aria-label="Search">
+          <svg class="icon icon-lg" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <button class="activity-btn" data-view="git" type="button" title="Source Control (Git)" aria-label="Source Control">
+          <svg class="icon icon-lg" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="4.5" cy="3.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/>
+            <circle cx="4.5" cy="12.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/>
+            <circle cx="11.5" cy="5.5" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/>
+            <path d="M4.5 5.2v5.6M11.5 7.2c0 2.6-2 3.3-7 3.3" fill="none" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+          <span id="badge-git" class="activity-badge hidden">0</span>
+        </button>
+        <button class="activity-btn" data-view="problems" type="button" title="Problems &amp; Diagnostics" aria-label="Problems">
+          <svg class="icon icon-lg" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2L14.5 13.5h-13L8 2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+            <path d="M8 6.2v3.3M8 11.4v.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <span id="badge-problems" class="activity-badge hidden">0</span>
+        </button>
+        <button class="activity-btn" data-view="runner" type="button" title="Command &amp; Test Runner" aria-label="Runner">
+          <svg class="icon icon-lg" viewBox="0 0 16 16" aria-hidden="true">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/>
+            <path d="M4.5 6l2.5 2-2.5 2M8.5 10h3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button class="activity-btn" data-view="codrive" type="button" title="Agent Co-Drive Feed" aria-label="Agent Co-Drive">
+          <svg class="icon icon-lg" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 1.5l1.7 4.3 4.3 1.7-4.3 1.7L8 13.5l-1.7-4.3L2 7.5l4.3-1.7L8 1.5z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+          </svg>
+          <span id="badge-codrive" class="activity-badge hidden">0</span>
+        </button>
+        <div class="activity-spacer"></div>
+        <button class="activity-btn" data-view="powerpack" type="button" title="OpenVSCode Power Pack (Stage 2)" aria-label="OpenVSCode Power Pack">
+          <svg class="icon icon-lg" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M9 1.5L3.5 9H8l-1 5.5L12.5 7H8l1-5.5z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </nav>
+
+      <!-- Collapsible Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Sidebar">
+        <!-- Explorer View -->
+        <section id="view-explorer" class="sidebar-view active" aria-label="File Explorer">
+          <div class="sidebar-header">
+            <span class="sidebar-title">EXPLORER</span>
+            <div class="sidebar-actions">
+              <button id="btn-new-file" class="icon-btn icon-btn-sm" type="button" title="New File" aria-label="New File">
+                <svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M4 2h5.5L12 4.5V14H4V2zM8 6.5v4M6 8.5h4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <button id="btn-new-dir" class="icon-btn icon-btn-sm" type="button" title="New Folder" aria-label="New Folder">
+                <svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M2 4h4l1.2 1.4H14V13H2V4zM8 7v3.6M6.2 8.8h3.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <button id="btn-toggle-hidden" class="icon-btn icon-btn-sm" type="button" title="Toggle Hidden Files" aria-label="Toggle Hidden Files">
+                <svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true">
+                  <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.3"/>
+                  <path d="M1.8 8c1.6-2.8 3.7-4.2 6.2-4.2S12.6 5.2 14.2 8c-1.6 2.8-3.7 4.2-6.2 4.2S3.4 10.8 1.8 8z" fill="none" stroke="currentColor" stroke-width="1.2"/>
+                </svg>
+              </button>
+              <button id="btn-refresh-tree" class="icon-btn icon-btn-sm" type="button" title="Refresh Explorer" aria-label="Refresh Explorer">
+                <svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M13 8a5 5 0 1 1-1.4-3.5M13 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="workspace-box">
+            <label class="field-label" for="workspace-select">Active Workspace</label>
+            <div class="workspace-select-row">
+              <select id="workspace-select" class="input-select" aria-label="Saved workspaces"></select>
+              <button id="btn-open-ws-toggle" class="btn btn-secondary btn-xs" type="button" title="Open Workspace Folder">Open</button>
+            </div>
+            <form id="workspace-open-form" class="workspace-open-form hidden">
+              <input id="workspace-path-input" class="input-text" type="text" placeholder="/mnt/e/project or /var/lib/agent-rocko/..." autocomplete="off">
+              <input id="workspace-name-input" class="input-text" type="text" placeholder="Optional display name" autocomplete="off">
+              <div id="allowed-roots-list" class="roots-chips"></div>
+              <div class="form-row-end">
+                <button id="btn-open-ws-cancel" class="btn btn-ghost btn-xs" type="button">Cancel</button>
+                <button class="btn btn-primary btn-xs" type="submit">Open Folder</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="tree-filter-wrap">
+            <input id="tree-filter-input" class="input-text input-sm" type="search" placeholder="Filter files..." autocomplete="off">
+          </div>
+
+          <div id="file-tree" class="file-tree" role="tree" aria-label="Workspace files"></div>
+        </section>
+
+        <!-- Search View -->
+        <section id="view-search" class="sidebar-view" aria-label="Workspace Search">
+          <div class="sidebar-header">
+            <span class="sidebar-title">SEARCH</span>
+            <span id="search-meta" class="sidebar-meta"></span>
+          </div>
+          <form id="search-form" class="sidebar-form">
+            <div class="search-input-row">
+              <input id="search-query" class="input-text" type="text" placeholder="Search across workspace..." autocomplete="off">
+              <button id="btn-search-regex" class="toggle-chip" type="button" title="Use Regular Expression">.*</button>
+              <button id="btn-search-case" class="toggle-chip" type="button" title="Match Case">Aa</button>
+            </div>
+            <div class="search-filters-grid">
+              <input id="search-glob" class="input-text input-sm" type="text" placeholder="Files glob (e.g. *.py)" autocomplete="off">
+              <input id="search-path" class="input-text input-sm" type="text" placeholder="Subfolder (optional)" autocomplete="off">
+            </div>
+            <button class="btn btn-primary btn-sm full-width" type="submit">Search Workspace</button>
+          </form>
+          <div id="search-results" class="sidebar-list"></div>
+        </section>
+
+        <!-- Source Control / Git View -->
+        <section id="view-git" class="sidebar-view" aria-label="Source Control">
+          <div class="sidebar-header">
+            <span class="sidebar-title">SOURCE CONTROL</span>
+            <div class="sidebar-actions">
+              <button id="btn-refresh-git" class="icon-btn icon-btn-sm" type="button" title="Refresh Git Status" aria-label="Refresh Git Status">
+                <svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M13 8a5 5 0 1 1-1.4-3.5M13 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div id="git-branch-card" class="git-branch-card">
+            <span id="git-branch-name" class="git-branch-name">Not checked</span>
+            <span id="git-sync-counts" class="git-sync-counts"></span>
+          </div>
+          <div id="git-content" class="sidebar-scroll"></div>
+        </section>
+
+        <!-- Problems Sidebar View -->
+        <section id="view-problems" class="sidebar-view" aria-label="Diagnostics and Problems">
+          <div class="sidebar-header">
+            <span class="sidebar-title">PROBLEMS</span>
+            <div class="sidebar-actions">
+              <button id="btn-diag-active" class="btn btn-secondary btn-xs" type="button" title="Check active file">File</button>
+              <button id="btn-diag-workspace" class="btn btn-primary btn-xs" type="button" title="Check workspace">All</button>
+            </div>
+          </div>
+          <div id="problems-sidebar-list" class="sidebar-list"></div>
+        </section>
+
+        <!-- Agent Co-Drive Feed View -->
+        <section id="view-codrive" class="sidebar-view" aria-label="Agent Co-Drive Activity">
+          <div class="sidebar-header">
+            <span class="sidebar-title">AGENT CO-DRIVE</span>
+            <div class="sidebar-actions">
+              <button id="btn-clear-activity" class="btn btn-ghost btn-xs" type="button" title="Clear Activity Feed">Clear</button>
+            </div>
+          </div>
+          <div class="codrive-summary-box">
+            <div class="codrive-summary-row">
+              <span>Session Revision</span>
+              <strong id="codrive-rev-label">rev 0</strong>
+            </div>
+            <div class="codrive-summary-row">
+              <span>Live Sync</span>
+              <button id="btn-toggle-autosync" class="btn btn-secondary btn-xs" type="button">ON</button>
+            </div>
+          </div>
+          <div class="sidebar-subhead">RECENT DIFFS</div>
+          <div id="codrive-diffs-list" class="sidebar-list compact-list"></div>
+          <div class="sidebar-subhead">ACTIVITY STREAM</div>
+          <div id="codrive-activity-list" class="sidebar-list"></div>
+        </section>
+
+        <!-- OpenVSCode Power Pack (Stage 2) View -->
+        <section id="view-powerpack" class="sidebar-view" aria-label="OpenVSCode Power Pack">
+          <div class="sidebar-header">
+            <span class="sidebar-title">OPENVSCODE PACK</span>
+            <div class="sidebar-actions">
+              <button id="btn-refresh-powerpack" class="icon-btn icon-btn-sm" type="button" title="Refresh Status" aria-label="Refresh OpenVSCode Status">
+                <svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M13 8a5 5 0 1 1-1.4-3.5M13 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div id="powerpack-card" class="powerpack-card"></div>
+        </section>
+      </aside>
+
+      <!-- Editor + Bottom Drawer Column -->
+      <main class="editor-column">
+        <!-- Editor Area -->
+        <section class="editor-group" aria-label="Code Editor">
+          <div class="editor-tabs-bar">
+            <div id="tabs-strip" class="tabs-strip" role="tablist" aria-label="Open editor tabs"></div>
+            <div class="editor-toolbar">
+              <div class="segmented-control" role="group" aria-label="Editor view mode">
+                <button id="btn-mode-code" class="seg-btn active" type="button" title="Code View">Code</button>
+                <button id="btn-mode-unified" class="seg-btn" type="button" title="Unified Diff">Unified</button>
+                <button id="btn-mode-split" class="seg-btn" type="button" title="Side-by-Side Diff">Split Diff</button>
+              </div>
+              <button id="btn-open-patch" class="btn btn-secondary btn-xs" type="button" title="Apply Surgical Patch (file_patch)">Patch</button>
+              <button id="btn-check-file" class="btn btn-secondary btn-xs" type="button" title="Check File Diagnostics">Check</button>
+              <button id="btn-save-file" class="btn btn-primary btn-xs" type="button" title="Save File (Ctrl+S)">Save</button>
+            </div>
+          </div>
+
+          <!-- Breadcrumb & File Metadata Bar -->
+          <div id="editor-breadcrumb" class="editor-breadcrumb hidden">
+            <div class="breadcrumb-left">
+              <span id="breadcrumb-path" class="breadcrumb-path"></span>
+              <span id="breadcrumb-sha" class="meta-pill" title="Optimistic Concurrency SHA-256"></span>
+              <span id="breadcrumb-actor" class="actor-badge hidden"></span>
+            </div>
+            <div class="breadcrumb-right">
+              <span id="breadcrumb-stats" class="breadcrumb-stats"></span>
+            </div>
+          </div>
+
+          <!-- Optimistic Concurrency / Remote Modification Banner -->
+          <div id="conflict-banner" class="conflict-banner hidden" role="alert">
+            <div class="conflict-text-wrap">
+              <strong id="conflict-title">File changed on disk</strong>
+              <span id="conflict-detail">Your unsaved buffer edits have been preserved.</span>
+            </div>
+            <div class="conflict-actions">
+              <button id="btn-conflict-diff" class="btn btn-secondary btn-xs" type="button">View Diff</button>
+              <button id="btn-conflict-reload" class="btn btn-secondary btn-xs" type="button">Reload Disk</button>
+              <button id="btn-conflict-overwrite" class="btn btn-danger btn-xs" type="button">Overwrite Disk</button>
+            </div>
+          </div>
+
+          <!-- Welcome / Empty Editor State -->
+          <div id="editor-welcome" class="editor-welcome">
+            <div class="welcome-card">
+              <div class="welcome-head">
+                <h1>Rocko Code IDE</h1>
+                <p>Co-driven codebase workbench for human developers and Agent Rocko orchestrators &amp; workers.</p>
+              </div>
+              <div class="welcome-grid">
+                <div class="welcome-panel">
+                  <h2>Quick Start</h2>
+                  <div class="welcome-actions">
+                    <button id="btn-welcome-open-ws" class="btn btn-primary btn-sm" type="button">Open Workspace Folder</button>
+                    <button id="btn-welcome-quick-open" class="btn btn-secondary btn-sm" type="button">Quick Open File (Ctrl+P)</button>
+                    <button id="btn-welcome-powerpack" class="btn btn-ghost btn-sm" type="button">OpenVSCode Power Pack Status</button>
+                  </div>
+                  <div class="welcome-subhead">Recent Files</div>
+                  <div id="welcome-recent-files" class="welcome-recent-list"></div>
+                </div>
+                <div class="welcome-panel">
+                  <h2>Keyboard Shortcuts</h2>
+                  <ul class="shortcut-list">
+                    <li><span>Quick Open File</span><kbd>Ctrl+P</kbd></li>
+                    <li><span>Save Active Buffer</span><kbd>Ctrl+S</kbd></li>
+                    <li><span>Search Workspace</span><kbd>Ctrl+Shift+F</kbd></li>
+                    <li><span>Toggle Sidebar</span><kbd>Ctrl+B</kbd></li>
+                    <li><span>Toggle Bottom Panel</span><kbd>Ctrl+`</kbd></li>
+                    <li><span>Indent / Outdent</span><kbd>Tab / Shift+Tab</kbd></li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Code Editor Surface -->
+          <div id="code-editor-surface" class="code-editor-surface hidden">
+            <div id="editor-gutter" class="editor-gutter" aria-hidden="true"></div>
+            <div class="editor-stage">
+              <pre id="editor-highlight" class="editor-highlight" aria-hidden="true"><code id="editor-highlight-code"></code></pre>
+              <textarea
+                id="editor-textarea"
+                class="editor-textarea"
+                spellcheck="false"
+                autocapitalize="off"
+                autocomplete="off"
+                autocorrect="off"
+                wrap="off"
+                aria-label="Code editor text"
+              ></textarea>
+            </div>
+          </div>
+
+          <!-- Diff Viewer Surface (Unified & Side-by-Side) -->
+          <div id="diff-surface" class="diff-surface hidden">
+            <div class="diff-toolbar">
+              <div class="diff-toolbar-left">
+                <span id="diff-source-label" class="diff-source-label">Local changes vs Disk</span>
+                <span id="diff-stats-badge" class="diff-stats-badge"></span>
+              </div>
+              <div class="diff-toolbar-right">
+                <button id="btn-diff-local" class="btn btn-ghost btn-xs" type="button">Local vs Disk</button>
+                <button id="btn-diff-git" class="btn btn-ghost btn-xs" type="button">Git Diff</button>
+                <button id="btn-diff-back" class="btn btn-secondary btn-xs" type="button">Back to Code</button>
+              </div>
+            </div>
+            <div id="diff-viewport" class="diff-viewport"></div>
+          </div>
+        </section>
+
+        <!-- Bottom Drawer -->
+        <section id="bottom-drawer" class="bottom-drawer" aria-label="Bottom Panel">
+          <div class="drawer-header">
+            <div class="drawer-tabs" role="tablist" aria-label="Bottom panel views">
+              <button class="drawer-tab active" data-drawer="problems" type="button" role="tab">
+                Problems <span id="drawer-badge-problems" class="inline-count">0</span>
+              </button>
+              <button class="drawer-tab" data-drawer="runner" type="button" role="tab">
+                Runner / Terminal
+              </button>
+              <button class="drawer-tab" data-drawer="timeline" type="button" role="tab">
+                Co-Drive Timeline <span id="drawer-badge-timeline" class="inline-count">0</span>
+              </button>
+            </div>
+            <div class="drawer-actions">
+              <button id="btn-drawer-collapse" class="icon-btn icon-btn-sm" type="button" title="Hide Panel" aria-label="Hide Bottom Panel">
+                <svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Drawer: Problems -->
+          <div id="drawer-problems" class="drawer-panel active">
+            <div class="drawer-toolbar">
+              <div class="drawer-toolbar-left">
+                <button id="btn-drawer-check-file" class="btn btn-secondary btn-xs" type="button">Check Active File</button>
+                <button id="btn-drawer-check-all" class="btn btn-primary btn-xs" type="button">Check Workspace</button>
+              </div>
+              <span id="drawer-problems-summary" class="drawer-meta">No diagnostics run yet</span>
+            </div>
+            <div id="drawer-problems-list" class="drawer-scroll"></div>
+          </div>
+
+          <!-- Drawer: Command / Test Runner -->
+          <div id="drawer-runner" class="drawer-panel">
+            <form id="runner-form" class="runner-bar">
+              <select id="runner-preset" class="input-select input-sm" aria-label="Command preset">
+                <option value="unittest">unittest</option>
+                <option value="pytest">pytest</option>
+                <option value="ruff">ruff</option>
+                <option value="python_check">python_check</option>
+                <option value="node_test">node_test</option>
+                <option value="git_log">git_log</option>
+                <option value="custom_safe">custom_safe</option>
+              </select>
+              <input id="runner-args" class="input-text input-sm runner-args-input" type="text" placeholder="Optional args (space-separated, e.g. discover -s tests -v)" autocomplete="off">
+              <input id="runner-timeout" class="input-text input-sm runner-timeout-input" type="number" min="5" max="120" value="60" title="Timeout in seconds (max 120)">
+              <button id="btn-runner-exec" class="btn btn-primary btn-xs" type="submit">Run</button>
+            </form>
+            <div id="runner-meta-bar" class="runner-meta-bar">
+              <span id="runner-cmd-preview" class="mono-muted">Select a preset and click Run (allow-listed executables, no shell injection).</span>
+              <span id="runner-status-pill" class="meta-pill hidden"></span>
+            </div>
+            <pre id="runner-output" class="runner-output"></pre>
+          </div>
+
+          <!-- Drawer: Co-Drive Timeline -->
+          <div id="drawer-timeline" class="drawer-panel">
+            <div class="drawer-toolbar">
+              <span class="drawer-meta">Live activity from human edits and Agent Rocko orchestrators/workers</span>
+              <button id="btn-timeline-refresh" class="btn btn-secondary btn-xs" type="button">Sync Now</button>
+            </div>
+            <div id="drawer-timeline-list" class="drawer-scroll"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- VS Code Signature Bottom Status Bar -->
+    <footer id="status-bar" class="status-bar" role="contentinfo">
+      <div class="status-left">
+        <span id="status-connection" class="status-item status-pill">Standalone</span>
+        <button id="status-git-btn" class="status-item status-btn" type="button" title="Open Source Control">
+          <span id="status-git-text">git: —</span>
+        </button>
+        <button id="status-problems-btn" class="status-item status-btn" type="button" title="Open Problems Panel">
+          <span id="status-problems-text">0 errors, 0 warnings</span>
+        </button>
+      </div>
+      <div class="status-right">
+        <span id="status-cursor" class="status-item">Ln 1, Col 1</span>
+        <span id="status-language" class="status-item">Plain Text</span>
+        <span id="status-revision" class="status-item">rev 0</span>
+        <button id="status-sync-btn" class="status-item status-btn" type="button" title="Toggle Live Co-Drive Sync">Sync: ON</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Quick Open File Palette (Ctrl+P) -->
+  <div id="quick-open-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Quick Open File">
+    <div class="palette-box">
+      <input id="quick-open-input" class="palette-input" type="text" placeholder="Type a file name to open..." autocomplete="off">
+      <div id="quick-open-list" class="palette-list"></div>
+    </div>
+  </div>
+
+  <!-- Surgical Patch Modal (file_patch) -->
+  <div id="patch-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Surgical File Patch">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <h3>Surgical File Patch</h3>
+        <button id="btn-patch-close" class="icon-btn icon-btn-sm" type="button" aria-label="Close">×</button>
+      </div>
+      <form id="patch-form" class="modal-body">
+        <div class="modal-meta-row">
+          <span id="patch-file-label" class="mono-accent"></span>
+          <span id="patch-sha-label" class="meta-pill"></span>
+        </div>
+        <div class="segmented-control" role="group" aria-label="Patch mode">
+          <button id="btn-patch-mode-target" class="seg-btn active" type="button">Exact Target</button>
+          <button id="btn-patch-mode-lines" class="seg-btn" type="button">Line Range</button>
+        </div>
+        <div id="patch-target-group" class="form-stack">
+          <label class="field-label" for="patch-target-text">Exact Target Text</label>
+          <textarea id="patch-target-text" class="input-textarea mono-input" rows="4" placeholder="Exact snippet to match in the file..."></textarea>
+          <label class="checkbox-row">
+            <input id="patch-replace-all" type="checkbox">
+            <span>Replace all occurrences</span>
+          </label>
+        </div>
+        <div id="patch-lines-group" class="form-grid-2 hidden">
+          <div class="form-stack">
+            <label class="field-label" for="patch-start-line">Start Line (1-indexed)</label>
+            <input id="patch-start-line" class="input-text" type="number" min="1" value="1">
+          </div>
+          <div class="form-stack">
+            <label class="field-label" for="patch-end-line">End Line (1-indexed)</label>
+            <input id="patch-end-line" class="input-text" type="number" min="1" value="1">
+          </div>
+        </div>
+        <div class="form-stack">
+          <label class="field-label" for="patch-replacement-text">Replacement Text</label>
+          <textarea id="patch-replacement-text" class="input-textarea mono-input" rows="4" placeholder="Replacement content..."></textarea>
+        </div>
+        <div class="modal-foot">
+          <button id="btn-patch-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+          <button class="btn btn-primary btn-sm" type="submit">Apply Patch</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Reusable Prompt / Confirmation Dialog (sandbox-safe replacement for prompt/confirm) -->
+  <div id="dialog-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Dialog">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="dialog-title">Confirm</h3>
+        <button id="btn-dialog-close" class="icon-btn icon-btn-sm" type="button" aria-label="Close">×</button>
+      </div>
+      <form id="dialog-form" class="modal-body">
+        <p id="dialog-message" class="dialog-message"></p>
+        <input id="dialog-input" class="input-text hidden" type="text" autocomplete="off">
+        <div class="modal-foot">
+          <button id="btn-dialog-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+          <button id="btn-dialog-confirm" class="btn btn-primary btn-sm" type="submit">Confirm</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

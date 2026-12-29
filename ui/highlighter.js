@@ -395,7 +395,14 @@ function tokenizeCssLine(line, state) {
       continue;
     }
     if (line.startsWith('/*', i)) {
-      state.inBlockComment = true;
+      const end = line.indexOf('*/', i + 2);
+      if (end === -1) {
+        pushToken(tokens, 'comment', line.slice(i));
+        state.inBlockComment = true;
+        break;
+      }
+      pushToken(tokens, 'comment', line.slice(i, end + 2));
+      i = end + 2;
       continue;
     }
     const ch = line[i];
@@ -582,7 +589,14 @@ function tokenizeCodeLine(line, spec, state) {
     }
 
     if (spec.blockComment && line.startsWith('/*', i)) {
-      state.inBlockComment = true;
+      const end = line.indexOf('*/', i + 2);
+      if (end === -1) {
+        pushToken(tokens, 'comment', line.slice(i));
+        state.inBlockComment = true;
+        break;
+      }
+      pushToken(tokens, 'comment', line.slice(i, end + 2));
+      i = end + 2;
       continue;
     }
 

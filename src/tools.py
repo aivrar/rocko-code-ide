@@ -22,6 +22,7 @@ try:
         MAX_READ_CHARS,
         SKIP_DIRS,
         IdeError,
+        _check_sensitive_rocko_path,
         atomic_write_utf8,
         detect_language,
         file_mutation_lock,
@@ -49,6 +50,7 @@ except ImportError:
         MAX_READ_CHARS,
         SKIP_DIRS,
         IdeError,
+        _check_sensitive_rocko_path,
         atomic_write_utf8,
         detect_language,
         file_mutation_lock,
@@ -211,6 +213,13 @@ def tool_tree_list(
     root_resolved = root.resolve(strict=True)
     entries: list[dict] = []
     truncated = False
+    visited_dirs: set[tuple[int, int]] = set()
+    try:
+        base_st = os.stat(base_dir)
+        if base_st.st_ino:
+            visited_dirs.add((base_st.st_dev, base_st.st_ino))
+    except OSError:
+        pass
 
     def walk(current_dir: Path, depth: int) -> None:
         nonlocal truncated
@@ -241,7 +250,13 @@ def tool_tree_list(
                 continue
 
             entry_path = Path(entry.path)
-            if entry.is_symlink():
+            try:
+                _check_sensitive_rocko_path(entry_path)
+            except IdeError:
+                continue
+
+            is_link = entry.is_symlink()
+            if is_link:
                 try:
                     resolved_link = entry_path.resolve(strict=False)
                 except (OSError, RuntimeError):
@@ -249,6 +264,10 @@ def tool_tree_list(
                 if not resolved_link.is_relative_to(root_resolved):
                     continue
                 if any(p.lower() == ".git" for p in resolved_link.relative_to(root_resolved).parts):
+                    continue
+                try:
+                    _check_sensitive_rocko_path(resolved_link)
+                except IdeError:
                     continue
                 is_dir = resolved_link.is_dir()
                 try:
@@ -258,7 +277,8 @@ def tool_tree_list(
             else:
                 try:
                     is_dir = entry.is_dir(follow_symlinks=False)
-                    size = 0 if is_dir else int(entry.stat(follow_symlinks=False).st_size)
+                    st_entry = entry.stat(follow_symlinks=False)
+                    size = 0 if is_dir else int(st_entry.st_size)
                 except OSError:
                     continue
 
@@ -276,7 +296,18 @@ def tool_tree_list(
                     "size_bytes": size,
                 }
             )
-            if is_dir and depth < max_depth:
+            if is_dir and not is_link and depth < max_depth:
+                dir_key: tuple[int, int] | None = None
+                try:
+                    dir_st = os.stat(entry_path)
+                    if dir_st.st_ino:
+                        dir_key = (dir_st.st_dev, dir_st.st_ino)
+                except OSError:
+                    dir_key = None
+                if dir_key is not None:
+                    if dir_key in visited_dirs:
+                        continue
+                    visited_dirs.add(dir_key)
                 walk(entry_path, depth + 1)
 
     walk(base_dir, 1)
@@ -898,6 +929,7 @@ def tool_code_search(
         glob=glob,
         max_results=max_results,
         rel_path=rel_path,
+        read_only=store.read_only,
     )
     if not store.read_only:
         store.record_activity(
@@ -927,6 +959,7 @@ def tool_git_status(
         log_limit=10 if log_limit is None else log_limit,
         rel_path=rel_path,
         staged=staged,
+        read_only=store.read_only,
     )
 
 
@@ -958,16 +991,20 @@ def tool_git_action(
         action=action,
         paths=paths,
         staged=staged,
+        read_only=store.read_only,
     )
-    revision = store.record_activity(
-        workspace_id=ws["workspace_id"],
-        actor=actor,
-        action=f"git_{action}",
-        rel_path=clean_paths[0] if len(clean_paths) == 1 else "",
-        summary=f"git {action}: {', '.join(clean_paths[:3])}",
-        diff=diff_text if action == "diff_file" else "",
-        bump_revision=(action != "diff_file"),
-    )
+    if store.read_only:
+        revision = store.get_session_state()["revision"]
+    else:
+        revision = store.record_activity(
+            workspace_id=ws["workspace_id"],
+            actor=actor,
+            action=f"git_{action}",
+            rel_path=clean_paths[0] if len(clean_paths) == 1 else "",
+            summary=f"git {action}: {', '.join(clean_paths[:3])}",
+            diff=diff_text if action == "diff_file" else "",
+            bump_revision=(action != "diff_file"),
+        )
     return {
         "ok": True,
         "action": action,
@@ -992,6 +1029,7 @@ def tool_diagnostics_check(
         data_dir=data_dir,
         rel_path=rel_path,
         max_files=max_files,
+        read_only=store.read_only,
     )
     if not store.read_only:
         store.record_activity(
@@ -1080,7 +1118,7 @@ def tool_vscode_server_status(
 ) -> dict:
     _check_allowed_keys(args, {"actor"})
     _resolve_actor(args, default_actor)
-    return probe_vscode_server_status(data_dir)
+    return probe_vscode_server_status(data_dir, read_only=store.read_only)
 
 
 ToolFn = Callable[[dict[str, Any], IdeStore, Path, str], dict]
@@ -1149,6 +1187,14 @@ def dispatch_tool(
                         f"Tool '{clean_tool}' action '{req_action}' is not permitted in read-only mode.",
                         status=403,
                     )
+            elif clean_tool == "git_action":
+                req_action = args_dict.get("action")
+                if req_action != "diff_file":
+                    raise IdeError(
+                        "tool.read_only",
+                        f"Tool '{clean_tool}' action '{req_action}' is not permitted in read-only mode.",
+                        status=403,
+                    )
             elif clean_tool not in READ_ONLY_TOOLS:
                 raise IdeError(
                     "tool.read_only",
@@ -1156,7 +1202,7 @@ def dispatch_tool(
                     status=403,
                 )
 
-        resolved_data = resolve_data_dir(data_dir)
+        resolved_data = resolve_data_dir(data_dir, create=not read_only)
         store = IdeStore(resolved_data, read_only=read_only)
         actor = (
             default_actor

@@ -123,7 +123,7 @@ class TestManifestAndStaticContracts(unittest.TestCase):
         self.assertEqual(m["schema_version"], 1)
         self.assertEqual(m["app_id"], "rocko-code-ide")
         self.assertEqual(m["name"], "Rocko Code IDE")
-        self.assertEqual(m["version"], "0.1.1")
+        self.assertEqual(m["version"], "0.1.2")
         self.assertEqual(m["tier"], 2)
         self.assertEqual(m["uses_rocko_components"], [])
         self.assertIs(m["isolate_from_shared"], True)
@@ -682,16 +682,16 @@ class TestSearchGitDiagnosticsRunnerSession(BackendTestBase):
     def test_command_run_allowlist_injection_and_tmpdir_pinning(self) -> None:
         self.open_default_workspace()
 
-        # Verify TMPDIR / TEMP / TMP are pinned to data_dir/tmp (never C:).
+        # Verify TMPDIR / TEMP / TMP are pinned to data_dir/tmp (never C:) using a workspace script.
+        (self.workspace_dir / "check_tmp.py").write_text(
+            "import os; print(os.environ['TMPDIR'], os.environ['TEMP'], os.environ['TMP'])\n",
+            encoding="utf-8",
+        )
         res = self.call(
             "command_run",
             {
                 "preset": "custom_safe",
-                "args": [
-                    "python",
-                    "-c",
-                    "import os; print(os.environ['TMPDIR'], os.environ['TEMP'], os.environ['TMP'])",
-                ],
+                "args": ["python", "check_tmp.py"],
                 "timeout_seconds": 15,
             },
         )
@@ -710,12 +710,47 @@ class TestSearchGitDiagnosticsRunnerSession(BackendTestBase):
             ["curl", "http://example.com"],
             ["/bin/sh", "-c", "echo hi"],
             ["python;echo", "--version"],
+            ["python", "-c", "print('pwned')"],
+            ["python3", "-c", "print('pwned')"],
+            ["node", "-e", "console.log('pwned')"],
+            ["node", "--eval", "console.log('pwned')"],
+            ["node", "-p", "1+1"],
             ["git", "push", "origin", "main"],
             ["git", "remote", "-v"],
+            ["git", "--exec-path=" + str(self.workspace_dir), "status"],
+            ["git", "diff", "--no-index", "/dev/null", "/etc/passwd"],
+            ["git", "--git-dir=/tmp", "status"],
+            ["git", "--work-tree=/tmp", "status"],
+            ["git", "--config-env=core.sshCommand=ENV", "status"],
+            ["git", "-c", "core.sshCommand=id", "status"],
+            ["git", "-C", "/tmp", "status"],
+            ["git", "log", "--output=/tmp/out.txt"],
+            ["git", "diff", "--ext-diff"],
+            ["git", "show", "--textconv"],
+            ["git", "ls-remote", "https://example.com"],
             ["npm", "install", "left-pad"],
+            ["npm", "x", "evil"],
+            ["npm", "add", "evil"],
+            ["npm", "create", "evil"],
+            ["npm", "run", "build"],
+            ["npm", "exec", "evil"],
+            ["ruff", "check", "--fix", "."],
         ):
             r_bad = self.call("command_run", {"preset": "custom_safe", "args": bad_args})
             self.assertFalse(r_bad["ok"], f"Expected rejection for {bad_args}")
+            self.assertEqual(r_bad["error"]["code"], "command.disallowed", f"Wrong code for {bad_args}: {r_bad}")
+            self.assertEqual(r_bad["error"]["status"], 403)
+
+        # Also block inline flags on node_test, --output on git_log, and --fix / outside paths on ruff.
+        for preset, bad_preset_args in (
+            ("node_test", ["-e", "console.log('pwn')"]),
+            ("git_log", ["--output=" + str(self.outside_root / "leak.txt")]),
+            ("ruff", ["--fix", "."]),
+            ("ruff", [str(self.outside_root)]),
+            ("python_check", [str(self.outside_root / "x.py")]),
+        ):
+            r_bad = self.call("command_run", {"preset": preset, "args": bad_preset_args})
+            self.assertFalse(r_bad["ok"], f"Expected rejection for preset={preset} args={bad_preset_args}")
             self.assertEqual(r_bad["error"]["code"], "command.disallowed")
             self.assertEqual(r_bad["error"]["status"], 403)
 
@@ -1367,15 +1402,17 @@ class TestBoundedRunnerSearchGitDiagnosticsAndStatus(BackendTestBase):
         self.open_default_workspace()
 
         # Noisy stdout and stderr exceeding MAX_CAPTURE_BYTES are bounded during streaming.
+        (self.workspace_dir / "noisy_script.py").write_text(
+            "import sys\n"
+            "sys.stdout.write(('\\u03b1' * 1000 + '\\n') * 200)\n"
+            "sys.stderr.write(('E' * 1000 + '\\n') * 200)\n",
+            encoding="utf-8",
+        )
         noisy = self.call(
             "command_run",
             {
                 "preset": "custom_safe",
-                "args": [
-                    "python",
-                    "-c",
-                    "import sys; sys.stdout.write(('α' * 1000 + '\\n') * 200); sys.stderr.write(('E' * 1000 + '\\n') * 200)",
-                ],
+                "args": ["python", "noisy_script.py"],
                 "timeout_seconds": 15,
             },
         )
@@ -1387,17 +1424,18 @@ class TestBoundedRunnerSearchGitDiagnosticsAndStatus(BackendTestBase):
 
         # Timeout must terminate both the child process and spawned grandchild subprocesses.
         pid_file = self.workspace_dir / "grandchild.pid"
-        code = (
+        (self.workspace_dir / "spawn_child.py").write_text(
             "import subprocess, sys, time\n"
             f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
             f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
-            "time.sleep(30)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
         )
         res = self.call(
             "command_run",
             {
                 "preset": "custom_safe",
-                "args": ["python", "-c", code],
+                "args": ["python", "spawn_child.py"],
                 "timeout_seconds": 1,
             },
         )
@@ -2421,6 +2459,125 @@ class TestHostContractAndHardening(unittest.TestCase):
         self.assertTrue(resp["ok"])
         self.assertTrue((self.data_dir / "ide.sqlite3").is_file())
         self.assertFalse((other_dir / "ide.sqlite3").exists())
+
+    def test_v012_security_and_read_only_regressions(self) -> None:
+        # IDE-02: is_c_drive_path matches ONLY C: / /mnt/c, never E: or D:.
+        self.assertTrue(ide_workspace.is_c_drive_path("C:\\Windows\\Temp"))
+        self.assertTrue(ide_workspace.is_c_drive_path("c:/Users/foo"))
+        self.assertTrue(ide_workspace.is_c_drive_path("\\\\?\\C:\\data"))
+        self.assertTrue(ide_workspace.is_c_drive_path("/mnt/c/Users"))
+        self.assertFalse(ide_workspace.is_c_drive_path("E:\\AgentRocko_tmp\\data"))
+        self.assertFalse(ide_workspace.is_c_drive_path("D:\\Projects\\app"))
+        self.assertFalse(ide_workspace.is_c_drive_path("/mnt/e/workspaces/proj"))
+
+        # IDE-01 / RED-01: Default allowed roots never include /mnt/e or /var/lib/agent-rocko directly,
+        # and AgentRocko Core source & /var/lib/agent-rocko/apps are unconditionally rejected.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCKO_IDE_ALLOWED_ROOTS", None)
+            default_roots = [str(r).replace("\\", "/") for r in ide_workspace.get_allowed_roots()]
+            self.assertNotIn("/mnt/e", default_roots)
+            self.assertNotIn("/var/lib/agent-rocko", default_roots)
+
+        for forbidden_path in (
+            Path("/var/lib/agent-rocko/apps/rocko-code-ide"),
+            Path("/var/lib/agent-rocko/state"),
+            Path("/mnt/e/AgentRocko"),
+            Path("/mnt/e/AgentRocko/src/agent_rocko/main.py"),
+            self.base_dir / "AgentRocko",
+        ):
+            with self.assertRaises(ide_workspace.IdeError) as ctx:
+                ide_workspace._check_sensitive_rocko_path(forbidden_path)
+            self.assertEqual(ctx.exception.status, 403)
+
+        # Trying to open an AgentRocko Core source directory under an allowed root is rejected.
+        fake_core = self.base_dir / "AgentRocko"
+        fake_core.mkdir(parents=True, exist_ok=True)
+        res_core = ide_main.invoke(
+            "workspace_open",
+            {"path": str(fake_core)},
+            data_dir=self.data_dir,
+        )
+        self.assertFalse(res_core["ok"])
+        self.assertEqual(res_core["error"]["code"], "path.forbidden")
+        self.assertEqual(res_core["error"]["status"], 403)
+
+        # IDE-03: read_only=True must NEVER create data_dir or data_dir/tmp on disk.
+        ro_never_exist = self.base_dir / "ro_never_exist"
+        ro_ctx = {
+            "app_id": "rocko-code-ide",
+            "db_path": str(ro_never_exist / "app.sqlite3"),
+            "read_only": True,
+        }
+        r_wl = ide_main.invoke("workspace_list", {}, ro_ctx)
+        self.assertTrue(r_wl["ok"])
+        self.assertFalse(ro_never_exist.exists(), "workspace_list(read_only=True) created data_dir!")
+
+        r_vs = ide_main.invoke("vscode_server_status", {}, ro_ctx)
+        self.assertTrue(r_vs["ok"])
+        self.assertFalse(ro_never_exist.exists(), "vscode_server_status(read_only=True) created data_dir!")
+
+        # IDE-04: check_diagnostics enforces MAX_FILE_BYTES cap cleanly instead of OOMing.
+        ide_main.invoke("workspace_open", {"path": str(self.workspace_dir)}, data_dir=self.data_dir)
+        oversized_py = self.workspace_dir / "huge_diag.py"
+        oversized_py.write_text("x = 1\n" * 500, encoding="utf-8")
+        with mock.patch.object(ide_runner, "MAX_FILE_BYTES", 64):
+            diag_res = ide_main.invoke("diagnostics_check", {"rel_path": "huge_diag.py"}, data_dir=self.data_dir)
+        self.assertTrue(diag_res["ok"])
+        self.assertEqual(diag_res["diagnostics"][0]["code"], "IO-SIZE")
+        self.assertEqual(diag_res["diagnostics"][0]["severity"], "warning")
+
+        # IDE-05: tree_list hides cli-sign-in.json and does not follow directory symlink loops.
+        (self.workspace_dir / "cli-sign-in.json").write_text('{"token":"x"}\n', encoding="utf-8")
+        (self.workspace_dir / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        loop_link = self.workspace_dir / "loop_dir"
+        try:
+            loop_link.symlink_to(self.workspace_dir, target_is_directory=True)
+            has_loop_link = True
+        except OSError:
+            has_loop_link = False
+        tree_res = ide_main.invoke("tree_list", {"depth": 5, "include_hidden": True}, data_dir=self.data_dir)
+        self.assertTrue(tree_res["ok"])
+        tree_rels = [e["rel_path"] for e in tree_res["entries"]]
+        self.assertNotIn("cli-sign-in.json", tree_rels)
+        if has_loop_link:
+            self.assertFalse(any(p.startswith("loop_dir/loop_dir") for p in tree_rels), tree_rels)
+
+        # IDE-07: git_action(diff_file) succeeds in read_only=True mode without mutating DB or creating tmp/.
+        git_env = dict(os.environ)
+        git_env["GIT_AUTHOR_NAME"] = "Test"
+        git_env["GIT_AUTHOR_EMAIL"] = "t@example.com"
+        git_env["GIT_COMMITTER_NAME"] = "Test"
+        git_env["GIT_COMMITTER_EMAIL"] = "t@example.com"
+        subprocess.run(["git", "init"], cwd=self.workspace_dir, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "add", "ok.py"], cwd=self.workspace_dir, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=self.workspace_dir, env=git_env, check=True, capture_output=True)
+        (self.workspace_dir / "ok.py").write_text("x = 2\n", encoding="utf-8")
+
+        tmp_subdir = self.data_dir / "tmp"
+        if tmp_subdir.exists():
+            shutil.rmtree(tmp_subdir)
+        ro_existing_ctx = {
+            "app_id": "rocko-code-ide",
+            "db_path": str(self.data_dir / "app.sqlite3"),
+            "read_only": True,
+        }
+        diff_ro = ide_main.invoke(
+            "git_action",
+            {"action": "diff_file", "paths": ["ok.py"]},
+            ro_existing_ctx,
+        )
+        self.assertTrue(diff_ro["ok"], diff_ro)
+        self.assertIn("x = 2", diff_ro["diff"])
+        self.assertFalse(tmp_subdir.exists(), "read_only git_action(diff_file) created data_dir/tmp!")
+
+        # Mutating git_action(stage) still rejected under read_only=True.
+        stage_ro = ide_main.invoke(
+            "git_action",
+            {"action": "stage", "paths": ["ok.py"]},
+            ro_existing_ctx,
+        )
+        self.assertFalse(stage_ro["ok"])
+        self.assertEqual(stage_ro["error"]["code"], "tool.read_only")
 
 
 if __name__ == "__main__":

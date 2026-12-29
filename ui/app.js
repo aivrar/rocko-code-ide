@@ -230,7 +230,11 @@ async function callTool(tool, toolArguments = {}, options = {}) {
   if (!bridge) {
     throw new BridgeError('Bridge not initialized.', 'bridge.not_ready');
   }
-  return bridge.invoke(tool, toolArguments, options);
+  const payload =
+    toolArguments && typeof toolArguments === 'object'
+      ? { actor: 'human', ...toolArguments }
+      : { actor: 'human' };
+  return bridge.invoke(tool, payload, options);
 }
 
 function activeWorkspacePath() {
@@ -643,17 +647,44 @@ async function handleRenameEntry(relPath) {
   const cleanNew = normalizeRelPath(newPath.trim());
   if (cleanNew === relPath) return;
   try {
-    await callTool('file_manage', { action: 'rename', rel_path: relPath, new_path: cleanNew });
+    await callTool('file_manage', {
+      action: 'rename',
+      rel_path: relPath,
+      new_path: cleanNew,
+      actor: 'human',
+    });
     if (!isCurrentWorkspace(targetWsPath, targetWsEpoch)) return;
-    if (state.tabs.has(relPath)) {
-      const tab = state.tabs.get(relPath);
-      state.tabs.delete(relPath);
-      tab.relPath = cleanNew;
-      tab.name = basename(cleanNew);
-      tab.language = detectLanguage(cleanNew);
-      state.tabs.set(cleanNew, tab);
-      state.tabOrder = state.tabOrder.map((p) => (p === relPath ? cleanNew : p));
-      if (state.activeTabPath === relPath) state.activeTabPath = cleanNew;
+    const prefix = `${relPath}/`;
+    const remapPath = (p) => {
+      if (p === relPath) return cleanNew;
+      if (p.startsWith(prefix)) return `${cleanNew}/${p.slice(prefix.length)}`;
+      return p;
+    };
+    const affected = Array.from(state.tabs.keys()).filter(
+      (k) => k === relPath || k.startsWith(prefix)
+    );
+    const remappedEntries = affected.map((oldKey) => {
+      const tab = state.tabs.get(oldKey);
+      const nextKey = remapPath(oldKey);
+      state.tabs.delete(oldKey);
+      tab.relPath = nextKey;
+      tab.name = basename(nextKey);
+      tab.language = detectLanguage(nextKey);
+      return [nextKey, tab];
+    });
+    for (const [nextKey, tab] of remappedEntries) {
+      state.tabs.set(nextKey, tab);
+    }
+    const seenOrder = new Set();
+    state.tabOrder = state.tabOrder
+      .map((p) => remapPath(p))
+      .filter((p) => {
+        if (seenOrder.has(p)) return false;
+        seenOrder.add(p);
+        return state.tabs.has(p);
+      });
+    if (state.activeTabPath) {
+      state.activeTabPath = remapPath(state.activeTabPath);
     }
     showToast(`Renamed to ${cleanNew}`, 'ok');
     await refreshTree();
@@ -677,10 +708,14 @@ async function handleDeleteEntry(relPath) {
   });
   if (!ok || !isCurrentWorkspace(targetWsPath, targetWsEpoch)) return;
   try {
-    await callTool('file_manage', { action: 'delete', rel_path: relPath });
+    await callTool('file_manage', { action: 'delete', rel_path: relPath, actor: 'human' });
     if (!isCurrentWorkspace(targetWsPath, targetWsEpoch)) return;
-    if (state.tabs.has(relPath)) {
-      removeTabLocally(relPath);
+    const prefix = `${relPath}/`;
+    const toRemove = Array.from(state.tabs.keys()).filter(
+      (k) => k === relPath || k.startsWith(prefix)
+    );
+    for (const key of toRemove) {
+      removeTabLocally(key);
     }
     showToast(`Deleted ${relPath}`, 'ok');
     await refreshTree();
@@ -1230,10 +1265,12 @@ async function syncSessionState({ force = false } = {}) {
     const remoteTabs = Array.isArray(res.open_tabs) ? res.open_tabs : [];
     const reloadQueue = [];
     const liveTabHashes = new Map();
+    const remoteTabSet = new Set();
 
     for (const entry of remoteTabs) {
       const rel = normalizeRelPath(typeof entry === 'string' ? entry : entry?.rel_path || entry?.path || '');
       if (!rel) continue;
+      remoteTabSet.add(rel);
       const rawSha = typeof entry === 'object' && typeof entry.content_sha256 === 'string'
         ? entry.content_sha256.trim()
         : '';
@@ -1276,6 +1313,15 @@ async function syncSessionState({ force = false } = {}) {
             existing.remoteSha256 = null;
             existing.conflict = null;
           }
+        }
+      }
+    }
+
+    // Prune clean tabs that were closed, renamed, or deleted remotely on revision change.
+    if (revChanged && !workspaceSwitched) {
+      for (const [rel, tab] of Array.from(state.tabs.entries())) {
+        if (!remoteTabSet.has(rel) && tab && !tab.dirty) {
+          removeTabLocally(rel);
         }
       }
     }

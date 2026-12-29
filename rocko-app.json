@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-code-ide",
   "name": "Rocko Code IDE",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "VS Code-inspired co-driven codebase workspace for humans and Agent Rocko orchestrators and workers, with optional Stage 2 OpenVSCode Power Pack status.",
   "tier": 2,
   "uses_rocko_components": [],
@@ -1234,7 +1234,8 @@
       "permissions": [
         "data.read",
         "data.write",
-        "workspace.read"
+        "workspace.read",
+        "workspace.write"
       ],
       "input_schema": {
         "type": "object",

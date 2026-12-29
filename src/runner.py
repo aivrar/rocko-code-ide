@@ -20,18 +20,26 @@ from pathlib import Path, PurePosixPath
 
 try:
     from .workspace import (
+        MAX_FILE_BYTES,
         SKIP_DIRS,
+        WINDOWS_DRIVE_RE,
         IdeError,
+        _check_sensitive_rocko_path,
         ensure_safe_tmp_dir,
         is_c_drive_path,
+        read_utf8_file,
         resolve_workspace_path,
     )
 except ImportError:
     from workspace import (
+        MAX_FILE_BYTES,
         SKIP_DIRS,
+        WINDOWS_DRIVE_RE,
         IdeError,
+        _check_sensitive_rocko_path,
         ensure_safe_tmp_dir,
         is_c_drive_path,
+        read_utf8_file,
         resolve_workspace_path,
     )
 
@@ -50,6 +58,17 @@ ALLOWED_EXECUTABLES = frozenset(
     }
 )
 
+ALLOWED_GIT_SUBCOMMANDS = frozenset(
+    {
+        "log",
+        "status",
+        "diff",
+        "show",
+        "branch",
+        "rev-parse",
+    }
+)
+
 FORBIDDEN_GIT_SUBCOMMANDS = frozenset(
     {
         "push",
@@ -57,6 +76,7 @@ FORBIDDEN_GIT_SUBCOMMANDS = frozenset(
         "fetch",
         "clone",
         "remote",
+        "ls-remote",
         "submodule",
         "clean",
         "reset",
@@ -68,6 +88,67 @@ FORBIDDEN_GIT_SUBCOMMANDS = frozenset(
         "cherry-pick",
         "am",
         "apply",
+        "checkout",
+        "restore",
+        "switch",
+        "commit",
+        "archive",
+        "add",
+        "rm",
+        "mv",
+        "stash",
+        "worktree",
+        "init",
+    }
+)
+
+FORBIDDEN_GIT_OPTION_PREFIXES = (
+    "--exec-path",
+    "--exec=",
+    "--git-dir",
+    "--work-tree",
+    "--config-env",
+    "--namespace",
+    "--super-prefix",
+    "--no-index",
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "--upload-pack",
+    "--receive-pack",
+    "--paginate",
+)
+
+FORBIDDEN_GIT_BRANCH_FLAGS = frozenset(
+    {
+        "-d",
+        "-D",
+        "-m",
+        "-M",
+        "-c",
+        "-C",
+        "-f",
+        "--delete",
+        "--move",
+        "--copy",
+        "--force",
+        "--set-upstream",
+        "--set-upstream-to",
+        "--unset-upstream",
+        "--edit-description",
+        "--create-reflog",
+    }
+)
+
+ALLOWED_NPM_SUBCOMMANDS = frozenset(
+    {
+        "--version",
+        "-v",
+        "ls",
+        "list",
+        "outdated",
+        "explain",
+        "why",
     }
 )
 
@@ -75,14 +156,78 @@ FORBIDDEN_NPM_SUBCOMMANDS = frozenset(
     {
         "install",
         "i",
+        "in",
+        "ins",
+        "add",
         "ci",
         "publish",
         "login",
         "adduser",
         "uninstall",
+        "un",
+        "rm",
+        "remove",
         "exec",
+        "x",
         "init",
+        "create",
         "update",
+        "up",
+        "upgrade",
+        "run",
+        "run-script",
+        "test",
+        "t",
+        "tst",
+        "start",
+        "stop",
+        "restart",
+        "explore",
+        "link",
+        "rebuild",
+        "config",
+        "set",
+    }
+)
+
+ALLOWED_PYTHON_MODULES = frozenset(
+    {
+        "unittest",
+        "pytest",
+        "py_compile",
+        "compileall",
+    }
+)
+
+FORBIDDEN_NODE_FLAGS = frozenset(
+    {
+        "-e",
+        "--eval",
+        "-p",
+        "--print",
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "-i",
+        "--interactive",
+        "--input-type",
+        "--env-file",
+        "-",
+    }
+)
+
+FORBIDDEN_RUFF_FLAGS = frozenset(
+    {
+        "--fix",
+        "--unsafe-fixes",
+        "--fix-only",
+        "--add-noqa",
+        "--output-file",
+        "-o",
+        "--config",
+        "--cache-dir",
     }
 )
 
@@ -134,9 +279,9 @@ class _SubprocessResult(tuple):
         return obj
 
 
-def build_safe_env(data_dir: Path) -> tuple[dict[str, str], Path]:
+def build_safe_env(data_dir: Path, *, read_only: bool = False) -> tuple[dict[str, str], Path]:
     """Build subprocess environment with TMPDIR/TEMP/TMP strictly pinned off C:."""
-    tmp_dir = ensure_safe_tmp_dir(data_dir)
+    tmp_dir = ensure_safe_tmp_dir(data_dir, create=not read_only)
     env = dict(os.environ)
     tmp_str = str(tmp_dir)
     env["TMPDIR"] = tmp_str
@@ -299,9 +444,10 @@ def _run_subprocess(
     max_capture_bytes: int = MAX_CAPTURE_BYTES,
     extra_env: dict[str, str] | None = None,
     strip_env_keys: tuple[str, ...] = (),
+    read_only: bool = False,
 ) -> _SubprocessResult:
     """Execute a subprocess safely with shell=False, bounded streaming capture, and tree timeout."""
-    env, tmp_dir = build_safe_env(data_dir)
+    env, tmp_dir = build_safe_env(data_dir, read_only=read_only)
     for key in strip_env_keys:
         env.pop(key, None)
     if extra_env:
@@ -495,32 +641,348 @@ def _validate_arg_strings(args: list[str]) -> list[str]:
     return cleaned
 
 
-def _validate_git_args(args: list[str]) -> None:
+def _check_single_path_candidate(val: str, root_resolved: Path, orig_arg: str) -> None:
+    """Reject any path-like command argument that resolves outside root_resolved or targets sensitive paths."""
+    if not val:
+        return
+    if is_c_drive_path(val):
+        raise IdeError(
+            "command.disallowed",
+            f"Argument '{orig_arg}' targets forbidden C: / /mnt/c storage.",
+            status=403,
+        )
+    norm = val.replace("\\", "/")
+    if norm.startswith("~"):
+        raise IdeError(
+            "command.disallowed",
+            f"Home-relative path argument '{orig_arg}' is not permitted in command_run.",
+            status=403,
+        )
+
+    parts = Path(norm).parts
+    is_abs = norm.startswith("/") or bool(WINDOWS_DRIVE_RE.match(norm))
+    has_traversal = ".." in parts
+
+    if is_abs:
+        try:
+            resolved = Path(norm).resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise IdeError(
+                "command.disallowed",
+                f"Invalid path argument '{orig_arg}': {exc}",
+                status=403,
+            ) from exc
+        if resolved != root_resolved and not resolved.is_relative_to(root_resolved):
+            raise IdeError(
+                "command.disallowed",
+                f"Path argument '{orig_arg}' resolves outside the active workspace.",
+                status=403,
+            )
+        _check_sensitive_rocko_path(resolved)
+        return
+
+    if has_traversal:
+        try:
+            resolved = (root_resolved / norm).resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise IdeError(
+                "command.disallowed",
+                f"Path traversal argument '{orig_arg}' is not permitted.",
+                status=403,
+            ) from exc
+        if resolved != root_resolved and not resolved.is_relative_to(root_resolved):
+            raise IdeError(
+                "command.disallowed",
+                f"Path argument '{orig_arg}' resolves outside the active workspace.",
+                status=403,
+            )
+        _check_sensitive_rocko_path(resolved)
+        return
+
+    # Check existing relative paths or symlinks inside workspace_root to block symlink escapes.
+    if not norm.startswith("-"):
+        candidate = root_resolved / norm
+        try:
+            exists_or_link = candidate.is_symlink() or candidate.exists()
+        except OSError:
+            exists_or_link = False
+        if exists_or_link:
+            try:
+                resolved = candidate.resolve(strict=False)
+            except (OSError, RuntimeError) as exc:
+                raise IdeError(
+                    "command.disallowed",
+                    f"Unresolvable path argument '{orig_arg}': {exc}",
+                    status=403,
+                ) from exc
+            if resolved != root_resolved and not resolved.is_relative_to(root_resolved):
+                raise IdeError(
+                    "command.disallowed",
+                    f"Symlink argument '{orig_arg}' escapes the active workspace.",
+                    status=403,
+                )
+            _check_sensitive_rocko_path(resolved)
+
+
+def _validate_workspace_arg_paths(args: list[str], workspace_root: Path) -> None:
+    """Validate that no command argument or option value resolves outside workspace_root."""
+    root_resolved = workspace_root.resolve(strict=True)
     for arg in args:
-        lower = arg.strip().lower()
+        stripped = arg.strip()
+        if not stripped:
+            continue
+        if is_c_drive_path(stripped):
+            raise IdeError(
+                "command.disallowed",
+                f"Argument '{arg}' targets forbidden C: / /mnt/c storage.",
+                status=403,
+            )
+        if stripped.startswith("-") and "=" in stripped:
+            _flag, val = stripped.split("=", 1)
+            _check_single_path_candidate(val, root_resolved, arg)
+            continue
+        if stripped.startswith("-") and not stripped.startswith("--") and len(stripped) > 2:
+            tail = stripped[2:]
+            if (
+                tail.startswith(("/", "\\", "~", "."))
+                or bool(WINDOWS_DRIVE_RE.match(tail))
+                or ".." in tail
+            ):
+                _check_single_path_candidate(tail, root_resolved, arg)
+            continue
+        if not stripped.startswith("-"):
+            _check_single_path_candidate(stripped, root_resolved, arg)
+            # Also inspect git rev:path syntax (e.g. HEAD:../secret) when not a Windows drive.
+            if ":" in stripped and not WINDOWS_DRIVE_RE.match(stripped):
+                _lhs, rhs = stripped.split(":", 1)
+                if rhs:
+                    _check_single_path_candidate(rhs, root_resolved, arg)
+
+
+def _validate_git_args(
+    args: list[str],
+    workspace_root: Path,
+    *,
+    require_subcommand: bool = True,
+) -> None:
+    subcommand: str | None = None
+    for arg in args:
+        tok = arg.strip()
+        lower = tok.lower()
+        # Reject -c / -C (and attached forms like -ccore.sshCommand=... or -C/tmp) and -o.
+        if (
+            tok in ("-c", "-C", "-o")
+            or (tok.startswith("-c") and not tok.startswith("--"))
+            or (tok.startswith("-C") and not tok.startswith("--"))
+            or (tok.startswith("-o") and not tok.startswith("--"))
+        ):
+            raise IdeError(
+                "command.disallowed",
+                f"Git option '{arg}' is not permitted in command_run.",
+                status=403,
+            )
+        for prefix in FORBIDDEN_GIT_OPTION_PREFIXES:
+            if lower == prefix or lower.startswith(prefix + "=") or (prefix.endswith("=") and lower.startswith(prefix)):
+                raise IdeError(
+                    "command.disallowed",
+                    f"Git option '{arg}' is not permitted in command_run.",
+                    status=403,
+                )
         if lower in FORBIDDEN_GIT_SUBCOMMANDS:
             raise IdeError(
                 "command.disallowed",
                 f"Git subcommand '{arg}' is not permitted in command_run.",
                 status=403,
             )
-        if lower.startswith("--upload-pack") or lower.startswith("--exec=") or lower == "-c":
+        if require_subcommand and subcommand is None and not tok.startswith("-"):
+            subcommand = lower
+            if subcommand not in ALLOWED_GIT_SUBCOMMANDS:
+                raise IdeError(
+                    "command.disallowed",
+                    f"Git subcommand '{arg}' is not permitted in command_run.",
+                    status=403,
+                )
+            continue
+        if subcommand == "branch":
+            if tok in FORBIDDEN_GIT_BRANCH_FLAGS or any(
+                lower.startswith(f + "=") for f in FORBIDDEN_GIT_BRANCH_FLAGS if f.startswith("--")
+            ):
+                raise IdeError(
+                    "command.disallowed",
+                    f"Mutating git branch option '{arg}' is not permitted in command_run.",
+                    status=403,
+                )
+            if not tok.startswith("-"):
+                raise IdeError(
+                    "command.disallowed",
+                    f"Positional git branch argument '{arg}' is not permitted in command_run.",
+                    status=403,
+                )
+
+    if require_subcommand and subcommand is None:
+        if not any(a.strip().lower() in ("--version", "-v") for a in args):
             raise IdeError(
                 "command.disallowed",
-                f"Git option '{arg}' is not permitted in command_run.",
+                f"Git requires an allow-listed read-only subcommand: {sorted(ALLOWED_GIT_SUBCOMMANDS)}",
                 status=403,
             )
+    _validate_workspace_arg_paths(args, workspace_root)
 
 
-def _validate_npm_args(args: list[str]) -> None:
+def _validate_npm_args(args: list[str], workspace_root: Path) -> None:
+    if not args:
+        raise IdeError(
+            "command.disallowed",
+            f"npm requires an allow-listed read-only subcommand: {sorted(ALLOWED_NPM_SUBCOMMANDS)}",
+            status=403,
+        )
+    subcmd: str | None = None
     for arg in args:
-        lower = arg.strip().lower()
+        tok = arg.strip()
+        lower = tok.lower()
         if lower in FORBIDDEN_NPM_SUBCOMMANDS:
             raise IdeError(
                 "command.disallowed",
                 f"npm subcommand '{arg}' is not permitted in command_run.",
                 status=403,
             )
+        if any(
+            lower == flag or lower.startswith(flag + "=")
+            for flag in ("--prefix", "--global", "-g", "--userconfig", "--globalconfig", "--cache", "--script-shell")
+        ):
+            raise IdeError(
+                "command.disallowed",
+                f"npm option '{arg}' is not permitted in command_run.",
+                status=403,
+            )
+        if subcmd is None:
+            subcmd = lower
+            if subcmd not in ALLOWED_NPM_SUBCOMMANDS:
+                raise IdeError(
+                    "command.disallowed",
+                    f"npm subcommand '{arg}' is not permitted in command_run.",
+                    status=403,
+                )
+    _validate_workspace_arg_paths(args, workspace_root)
+
+
+def _validate_python_args(args: list[str], workspace_root: Path) -> None:
+    if not args:
+        raise IdeError(
+            "command.disallowed",
+            "Interactive python invocation is not permitted in command_run.",
+            status=403,
+        )
+    idx = 0
+    while idx < len(args):
+        tok = args[idx].strip()
+        lower = tok.lower()
+        if (
+            tok in ("-c", "-i", "-")
+            or (tok.startswith("-c") and not tok.startswith("--"))
+            or (tok.startswith("-i") and not tok.startswith("--"))
+            or lower == "--command"
+            or lower.startswith("--command=")
+        ):
+            raise IdeError(
+                "command.disallowed",
+                f"Inline or interactive python flag '{args[idx]}' is not permitted in command_run.",
+                status=403,
+            )
+        if tok == "-m" or (tok.startswith("-m") and not tok.startswith("--")):
+            mod = tok[2:] if len(tok) > 2 else (args[idx + 1].strip() if idx + 1 < len(args) else "")
+            if mod not in ALLOWED_PYTHON_MODULES:
+                raise IdeError(
+                    "command.disallowed",
+                    f"Python module '-m {mod}' is not permitted in command_run.",
+                    status=403,
+                )
+            if tok == "-m":
+                idx += 2
+                continue
+        idx += 1
+    _validate_workspace_arg_paths(args, workspace_root)
+
+
+def _validate_node_args(args: list[str], workspace_root: Path) -> None:
+    for arg in args:
+        tok = arg.strip()
+        lower = tok.lower()
+        if (
+            lower in FORBIDDEN_NODE_FLAGS
+            or (tok.startswith("-e") and not tok.startswith("--"))
+            or (tok.startswith("-p") and not tok.startswith("--"))
+            or (tok.startswith("-r") and not tok.startswith("--"))
+            or (tok.startswith("-i") and not tok.startswith("--"))
+            or any(
+                lower.startswith(f + "=")
+                for f in (
+                    "--eval",
+                    "--print",
+                    "--require",
+                    "--import",
+                    "--loader",
+                    "--experimental-loader",
+                    "--input-type",
+                    "--env-file",
+                )
+            )
+        ):
+            raise IdeError(
+                "command.disallowed",
+                f"Node inline/loader flag '{arg}' is not permitted in command_run.",
+                status=403,
+            )
+    _validate_workspace_arg_paths(args, workspace_root)
+
+
+def _validate_ruff_args(
+    args: list[str],
+    workspace_root: Path,
+    *,
+    require_subcommand: bool = False,
+) -> None:
+    if require_subcommand:
+        if not args or args[0].strip().lower() not in ("check", "version", "--version"):
+            raise IdeError(
+                "command.disallowed",
+                "ruff in command_run only permits 'check' or 'version'.",
+                status=403,
+            )
+    for arg in args:
+        tok = arg.strip()
+        lower = tok.lower()
+        if (
+            lower in FORBIDDEN_RUFF_FLAGS
+            or (tok.startswith("-o") and not tok.startswith("--"))
+            or any(lower.startswith(f + "=") for f in FORBIDDEN_RUFF_FLAGS if f.startswith("--"))
+        ):
+            raise IdeError(
+                "command.disallowed",
+                f"Ruff option '{arg}' is not permitted in command_run.",
+                status=403,
+            )
+    _validate_workspace_arg_paths(args, workspace_root)
+
+
+def _validate_pytest_args(args: list[str], workspace_root: Path) -> None:
+    for arg in args:
+        tok = arg.strip()
+        lower = tok.lower()
+        if (
+            tok in ("-c", "-o")
+            or (tok.startswith("-c") and not tok.startswith("--"))
+            or any(
+                lower == f or lower.startswith(f + "=")
+                for f in ("--rootdir", "--basetemp", "--junitxml", "--log-file", "--override-ini")
+            )
+        ):
+            raise IdeError(
+                "command.disallowed",
+                f"pytest option '{arg}' is not permitted in command_run.",
+                status=403,
+            )
+    _validate_workspace_arg_paths(args, workspace_root)
 
 
 def run_bounded_command(
@@ -536,18 +998,23 @@ def run_bounded_command(
     bounded_timeout = max(1, min(120, int(timeout_seconds)))
 
     if preset == "unittest":
+        _validate_workspace_arg_paths(extra, workspace_root)
         argv = [sys.executable, "-m", "unittest", *(extra or ["discover", "-v"])]
     elif preset == "pytest":
+        _validate_pytest_args(extra, workspace_root)
         pytest_bin = shutil.which("pytest")
         argv = [pytest_bin, *extra] if pytest_bin else [sys.executable, "-m", "pytest", *extra]
     elif preset == "ruff":
-        argv = ["ruff", "check", *(extra or ["."])]
+        _validate_ruff_args(extra, workspace_root, require_subcommand=False)
+        argv = ["ruff", "check", "--no-fix", *(extra or ["."])]
     elif preset == "node_test":
+        _validate_node_args(extra, workspace_root)
         argv = ["node", "--test", *extra]
     elif preset == "git_log":
-        _validate_git_args(extra)
+        _validate_git_args(extra, workspace_root, require_subcommand=False)
         argv = ["git", "log", "-n", "15", "--oneline", *extra]
     elif preset == "python_check":
+        _validate_workspace_arg_paths(extra, workspace_root)
         if extra:
             argv = [sys.executable, "-m", "py_compile", *extra]
         else:
@@ -574,9 +1041,19 @@ def run_bounded_command(
             )
         rest = extra[1:]
         if exe == "git":
-            _validate_git_args(rest)
+            _validate_git_args(rest, workspace_root, require_subcommand=True)
         elif exe == "npm":
-            _validate_npm_args(rest)
+            _validate_npm_args(rest, workspace_root)
+        elif exe in ("python", "python3"):
+            _validate_python_args(rest, workspace_root)
+        elif exe == "node":
+            _validate_node_args(rest, workspace_root)
+        elif exe == "ruff":
+            _validate_ruff_args(rest, workspace_root, require_subcommand=True)
+        elif exe == "pytest":
+            _validate_pytest_args(rest, workspace_root)
+        else:
+            _validate_workspace_arg_paths(rest, workspace_root)
         resolved_exe = sys.executable if exe in ("python", "python3") else exe
         argv = [resolved_exe, *rest]
     else:
@@ -587,7 +1064,11 @@ def run_bounded_command(
     if argv and argv[0] == "git":
         root_resolved = workspace_root.resolve(strict=True)
         parent = root_resolved.parent
-        extra_env = {"GIT_CEILING_DIRECTORIES": str(parent) if parent != root_resolved else ""}
+        extra_env = {
+            "GIT_CEILING_DIRECTORIES": str(parent) if parent != root_resolved else "",
+            "GIT_PAGER": "cat",
+            "PAGER": "cat",
+        }
         strip_env = AMBIENT_GIT_ENV_VARS
 
     res = _run_subprocess(
@@ -642,6 +1123,7 @@ def search_workspace(
     glob: str | None = None,
     max_results: int = 100,
     rel_path: str = "",
+    read_only: bool = False,
 ) -> dict:
     """Search files in workspace_root using ripgrep when installed, or a pure-Python fallback."""
     if not query:
@@ -673,6 +1155,7 @@ def search_workspace(
             case_sensitive=case_sensitive,
             glob=glob,
             max_results=limit,
+            read_only=read_only,
         )
 
     return _search_with_python(
@@ -775,6 +1258,7 @@ def _search_with_rg(
     case_sensitive: bool,
     glob: str | None,
     max_results: int,
+    read_only: bool = False,
 ) -> dict:
     root_resolved = workspace_root.resolve(strict=True)
     candidate_rels: list[str] = []
@@ -828,6 +1312,7 @@ def _search_with_rg(
             data_dir=data_dir,
             timeout_seconds=remaining,
             max_capture_bytes=rg_capture_limit,
+            read_only=read_only,
         )
         exit_code, stdout, stderr, timed_out, _ms, _tmp = res
         if exit_code not in (0, 1) and not timed_out:
@@ -1013,6 +1498,7 @@ def _run_git(
     data_dir: Path,
     timeout_seconds: int = 15,
     max_capture_bytes: int = MAX_CAPTURE_BYTES,
+    read_only: bool = False,
 ) -> _SubprocessResult:
     """Run Git strictly scoped to workspace_root with literal pathspecs."""
     root_resolved = workspace_root.resolve(strict=True)
@@ -1029,10 +1515,11 @@ def _run_git(
         max_capture_bytes=max_capture_bytes,
         extra_env=extra_env,
         strip_env_keys=AMBIENT_GIT_ENV_VARS,
+        read_only=read_only,
     )
 
 
-def _is_git_repo(workspace_root: Path, data_dir: Path) -> bool:
+def _is_git_repo(workspace_root: Path, data_dir: Path, *, read_only: bool = False) -> bool:
     if not shutil.which("git"):
         return False
     root_resolved = workspace_root.resolve(strict=True)
@@ -1042,6 +1529,7 @@ def _is_git_repo(workspace_root: Path, data_dir: Path) -> bool:
         data_dir=data_dir,
         timeout_seconds=10,
         max_capture_bytes=16384,
+        read_only=read_only,
     )
     if code != 0 or timed_out:
         return False
@@ -1062,10 +1550,11 @@ def get_git_status(
     log_limit: int = 10,
     rel_path: str = "",
     staged: bool = False,
+    read_only: bool = False,
 ) -> dict:
     """Return Git status, recent commits, and optional file diff for workspace_root."""
     root_resolved = workspace_root.resolve(strict=True)
-    if not _is_git_repo(root_resolved, data_dir):
+    if not _is_git_repo(root_resolved, data_dir, read_only=read_only):
         return {
             "ok": True,
             "is_git_repo": False,
@@ -1085,6 +1574,7 @@ def get_git_status(
         data_dir=data_dir,
         timeout_seconds=15,
         max_capture_bytes=MAX_GIT_STATUS_CAPTURE_BYTES,
+        read_only=read_only,
     )
     code, out, err, _to, _ms, _tmp = sres
     if code != 0:
@@ -1177,6 +1667,7 @@ def get_git_status(
             data_dir=data_dir,
             timeout_seconds=15,
             max_capture_bytes=256 * 1024,
+            read_only=read_only,
         )
         if lcode == 0 and lout.strip():
             for row in lout.splitlines():
@@ -1207,6 +1698,7 @@ def get_git_status(
             data_dir=data_dir,
             timeout_seconds=15,
             max_capture_bytes=MAX_GIT_DIFF_CHARS * 4,
+            read_only=read_only,
         )
         dcode, dout, _derr, _dto, _dms, _dtmp = dres
         if dcode == 0:
@@ -1236,10 +1728,11 @@ def run_git_action(
     action: str,
     paths: list[str],
     staged: bool = False,
+    read_only: bool = False,
 ) -> tuple[list[str], str, str]:
     """Perform bounded local-only Git actions (stage, unstage, diff_file, discard_file)."""
     root_resolved = workspace_root.resolve(strict=True)
-    if not _is_git_repo(root_resolved, data_dir):
+    if not _is_git_repo(root_resolved, data_dir, read_only=read_only):
         raise IdeError("git.not_a_repo", "Active workspace is not a Git repository.", status=400)
 
     if not paths:
@@ -1297,6 +1790,7 @@ def run_git_action(
             data_dir=data_dir,
             timeout_seconds=20,
             max_capture_bytes=MAX_GIT_DIFF_CHARS * 4,
+            read_only=read_only,
         )
         code, out, err, _to, _ms, _tmp = dres
         out_trunc = bool(getattr(dres, "stdout_truncated", False))
@@ -1310,6 +1804,7 @@ def run_git_action(
                 data_dir=data_dir,
                 timeout_seconds=20,
                 max_capture_bytes=MAX_GIT_DIFF_CHARS * 4,
+                read_only=read_only,
             )
             scode, sout, _serr, _sto, _sms, _stmp = sres
             if scode == 0 and sout.strip():
@@ -1341,6 +1836,7 @@ def check_diagnostics(
     data_dir: Path,
     rel_path: str = "",
     max_files: int = 50,
+    read_only: bool = False,
 ) -> dict:
     """Run syntax and lint checks on Python, JSON, and JS files."""
     limit = max(1, min(200, int(max_files)))
@@ -1367,8 +1863,13 @@ def check_diagnostics(
                         break
     else:
         # Prefer changed git files if repo has modified/untracked supported files.
-        if _is_git_repo(workspace_root, data_dir):
-            gs = get_git_status(workspace_root=workspace_root, data_dir=data_dir, log_limit=0)
+        if _is_git_repo(workspace_root, data_dir, read_only=read_only):
+            gs = get_git_status(
+                workspace_root=workspace_root,
+                data_dir=data_dir,
+                log_limit=0,
+                read_only=read_only,
+            )
             seen: set[str] = set()
             for bucket in (gs["staged"], gs["unstaged"], gs["untracked"]):
                 for item in bucket:
@@ -1417,21 +1918,23 @@ def check_diagnostics(
 
     if py_files:
         checked_tools.append("python_ast")
+        valid_py_rels: list[str] = []
         for rel, fpath in py_files:
             try:
-                source = fpath.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
+                source, _raw, _sha = read_utf8_file(fpath, max_bytes=MAX_FILE_BYTES)
+            except IdeError as exc:
                 diagnostics.append(
                     {
                         "file": rel,
                         "line": 1,
                         "col": 1,
-                        "severity": "error",
-                        "code": "IO-UTF8",
-                        "message": str(exc),
+                        "severity": "warning" if exc.code == "file.too_large" else "error",
+                        "code": "IO-SIZE" if exc.code == "file.too_large" else "IO-UTF8",
+                        "message": exc.message,
                     }
                 )
                 continue
+            valid_py_rels.append(rel)
             try:
                 ast.parse(source, filename=rel)
             except SyntaxError as exc:
@@ -1447,14 +1950,15 @@ def check_diagnostics(
                 )
 
         ruff_bin = shutil.which("ruff")
-        if ruff_bin:
+        if ruff_bin and valid_py_rels:
             checked_tools.append("ruff")
             rres = _run_subprocess(
-                [ruff_bin, "check", "--output-format", "json", "--no-fix", "--", *[r for r, _ in py_files]],
+                [ruff_bin, "check", "--output-format", "json", "--no-fix", "--", *valid_py_rels],
                 cwd=workspace_root,
                 data_dir=data_dir,
                 timeout_seconds=25,
                 max_capture_bytes=MAX_RUFF_CAPTURE_BYTES,
+                read_only=read_only,
             )
             rc, rout, rerr, rto, _rms, _rtmp = rres
             rout_trunc = bool(getattr(rres, "stdout_truncated", False))
@@ -1523,16 +2027,16 @@ def check_diagnostics(
         checked_tools.append("json")
         for rel, fpath in json_files:
             try:
-                source = fpath.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
+                source, _raw, _sha = read_utf8_file(fpath, max_bytes=MAX_FILE_BYTES)
+            except IdeError as exc:
                 diagnostics.append(
                     {
                         "file": rel,
                         "line": 1,
                         "col": 1,
-                        "severity": "error",
-                        "code": "IO-UTF8",
-                        "message": str(exc),
+                        "severity": "warning" if exc.code == "file.too_large" else "error",
+                        "code": "IO-SIZE" if exc.code == "file.too_large" else "IO-UTF8",
+                        "message": exc.message,
                     }
                 )
                 continue
@@ -1560,6 +2064,7 @@ def check_diagnostics(
                 data_dir=data_dir,
                 timeout_seconds=10,
                 max_capture_bytes=MAX_CAPTURE_BYTES,
+                read_only=read_only,
             )
             if nto:
                 raise IdeError(
@@ -1697,7 +2202,7 @@ def _verify_openvscode_argv(
 
 
 def _is_verified_openvscode_pid(
-    pid: int, install_dir: Path, binary_path: Path, data_dir: Path
+    pid: int, install_dir: Path, binary_path: Path, data_dir: Path, *, read_only: bool = False
 ) -> bool:
     """Verify pid is alive, non-zombie, and actually runs OpenVSCode Server from install_dir."""
     if pid <= 0:
@@ -1759,12 +2264,14 @@ def _is_verified_openvscode_pid(
     if not ps_bin:
         return False
     try:
+        sub_cwd = data_dir if data_dir.is_dir() else Path.cwd()
         pcode, pout, _perr, pto, _pms, _ptmp = _run_subprocess(
             [ps_bin, "-p", str(pid), "-o", "stat=,args="],
-            cwd=data_dir,
+            cwd=sub_cwd,
             data_dir=data_dir,
             timeout_seconds=5,
             max_capture_bytes=16384,
+            read_only=read_only,
         )
     except IdeError:
         return False
@@ -1782,7 +2289,7 @@ def _is_verified_openvscode_pid(
     )
 
 
-def probe_vscode_server_status(data_dir: Path) -> dict:
+def probe_vscode_server_status(data_dir: Path, *, read_only: bool = False) -> dict:
     """Probe optional Stage 2 MIT OpenVSCode Server status without downloading anything."""
     env_dir = os.environ.get("ROCKO_OPENVSCODE_DIR", "").strip()
     if env_dir and not is_c_drive_path(env_dir):
@@ -1808,7 +2315,9 @@ def probe_vscode_server_status(data_dir: Path) -> dict:
     if installed and binary_file is not None and pid_file.is_file():
         try:
             pid = int(pid_file.read_text(encoding="utf-8").strip())
-            running = _is_verified_openvscode_pid(pid, install_dir, binary_file, data_dir)
+            running = _is_verified_openvscode_pid(
+                pid, install_dir, binary_file, data_dir, read_only=read_only
+            )
         except (ValueError, OSError):
             running = False
 
@@ -1817,11 +2326,13 @@ def probe_vscode_server_status(data_dir: Path) -> dict:
     node_version = ""
     if node_bin:
         try:
+            sub_cwd = data_dir if data_dir.is_dir() else Path.cwd()
             nc, nout, _nerr, nto, _nms, _ntmp = _run_subprocess(
                 [node_bin, "--version"],
-                cwd=data_dir,
+                cwd=sub_cwd,
                 data_dir=data_dir,
                 timeout_seconds=5,
+                read_only=read_only,
             )
             if not nto and nc == 0:
                 node_version = nout.strip()

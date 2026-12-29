@@ -1,4 +1,4 @@
-# Rocko Code IDE (`rocko-code-ide`) — Design Brief (v0.1.0)
+# Rocko Code IDE (`rocko-code-ide`) — Design Brief (v0.1.2)
 
 ## Mission
 Build **`rocko-code-ide`** ("Rocko Code IDE"), an official MIT-licensed Tier 2 **Agent Rocko App** giving both human developers and **any Agent Rocko orchestrator or worker role of any level** (Master Rocko, sub-orchestrators, sub-sub-orchestrators, workers, reviewers) a live, co-driven codebase IDE inside Agent Rocko's Canvas — plus a clean, optional Stage 2 manager for launching full MIT `microsoft/vscode` (`openvscode-server` + Open VSX) stored strictly on `E:`.
@@ -15,14 +15,14 @@ Build **`rocko-code-ide`** ("Rocko Code IDE"), an official MIT-licensed Tier 2 *
      - **Multi-Tab Code Editor** with line numbers, VS Code Dark+ syntax highlighting (`highlighter.js` for Python, JS/TS, Rust, JSON, HTML, CSS, Markdown, Bash, YAML, SQL, Go), `Ctrl+S` save, `Ctrl+P` quick file open, `Ctrl+Shift+F` search, Tab/Shift+Tab indent, live cursor position, dirty indicator, optimistic `content_sha256` conflict detection, and **Side-by-Side / Unified Diff toggle**!
      - **Bottom Drawer** (Problems / Diagnostics + Bounded Test/Command Runner output + Live Agent Co-Drive Activity timeline showing every edit, patch, search, or check performed by Rocko/orchestrators/workers with actor badges!).
 3. **Structured Co-Driving for Orchestrators & Workers of Every Level:**
-   - Agents NEVER drive the IDE via brittle clicks — they call the exact same typed tools backed by the project folder on disk and shared SQLite session state (`data/app.sqlite3`), so every agent read, patch, diagnostic check, or test run updates open tabs, live diffs, and the co-drive timeline for the human in real time.
+   - Agents NEVER drive the IDE via brittle clicks — they call the exact same typed tools backed by the project folder on disk and shared SQLite session state (`data/ide.sqlite3`), so every agent read, patch, diagnostic check, or test run updates open tabs, live diffs, and the co-drive timeline for the human in real time.
    - Concurrent edits are protected by SHA-256 optimistic concurrency (`expected_sha256` → `409 file.conflict` with current hash & diff preview) and session `expected_revision` (`409 revision.conflict`).
 4. **Strict Portable Storage & Path Containment (Zero `C:` Writes):**
    - Only allow workspace roots under `/var/lib/agent-rocko` (excluding sensitive secret/auth internals like `secrets/`, `credentials/`, `cli-sign-in.json`) OR `/mnt/e/` (or `ROCKO_IDE_ALLOWED_ROOTS` in tests).
    - Refuse `C:`, `/mnt/c`, `..` traversal, NUL/control characters, symlink escapes outside the workspace root, and writes into `.git/`.
    - Subprocesses (`command_run`) MUST inject `TMPDIR`, `TEMP`, `TMP` strictly inside the app's `data/tmp` (or `/var/tmp`) — never `C:`.
 5. **Runtime Manifest (`rocko-app.json`):**
-   - `"schema_version": 1`, `"app_id": "rocko-code-ide"`, `"name": "Rocko Code IDE"`, `"version": "0.1.0"`, `"tier": 2`, `"uses_rocko_components": []`, `"isolate_from_shared": false`, `"python": {"version": "3.14.7", "entrypoint": "src/main.py", "requirements": [], "allow_source_builds": false}`, `"permissions": ["data.read", "data.write", "workspace.read", "workspace.write"]`, `"resources": {"gpu": false, "min_vram_mb": 0, "max_timeout_seconds": 600}`.
+   - `"schema_version": 1`, `"app_id": "rocko-code-ide"`, `"name": "Rocko Code IDE"`, `"version": "0.1.2"`, `"tier": 2`, `"uses_rocko_components": []`, `"isolate_from_shared": true`, `"python": {"version": "3.14.7", "entrypoint": "src/main.py", "requirements": [], "allow_source_builds": false}`, `"permissions": ["data.read", "data.write", "workspace.read", "workspace.write"]`, `"resources": {"gpu": false, "min_vram_mb": 0, "max_timeout_seconds": 600}`.
    - Zero extra third-party pip dependencies required for Stage 1 (pure Python 3.14 stdlib + OS `git` / `rg` / `ruff` / `python` / `node` detected dynamically!).
    - Closed schemas (`"additionalProperties": false`) on ALL 14 tools, respecting `rocko_apps_contracts.py` schema bounds (shallow, bounded lengths/items).
 6. **14 Typed Tools:**

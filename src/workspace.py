@@ -20,7 +20,9 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-DEFAULT_ALLOWED_ROOTS = ("/var/lib/agent-rocko", "/mnt/e")
+DEFAULT_ALLOWED_ROOTS = ("/var/lib/agent-rocko/workspaces",)
+
+APP_INSTALL_ROOT = Path(__file__).resolve().parent.parent
 
 SKIP_DIRS = frozenset(
     {
@@ -41,11 +43,21 @@ SENSITIVE_ROCKO_SUBPATHS = frozenset(
         "keys",
         ".ssh",
         "cli-sign-in.json",
+        "apps",
+        "components",
+        "optional_ecosystem_packs",
+        "state",
+        "guardian-state",
+        "models",
+        "config",
     }
 )
 
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+C_DRIVE_RE = re.compile(r"^(?:\\\\\?\\|//\?/)?[cC]:")
 MNT_C_RE = re.compile(r"^/mnt/c(?:/|$)", re.IGNORECASE)
+BARE_MNT_DRIVE_RE = re.compile(r"^/mnt/[a-zA-Z]/?$")
+BARE_WIN_DRIVE_RE = re.compile(r"^[a-zA-Z]:[/\\]?$")
 
 EXT_TO_LANGUAGE = {
     "py": "python",
@@ -144,7 +156,7 @@ def is_c_drive_path(raw: str) -> bool:
     if not text:
         return False
     normalized = text.replace("\\", "/")
-    if WINDOWS_DRIVE_RE.match(normalized):
+    if C_DRIVE_RE.match(normalized):
         return True
     if MNT_C_RE.match(normalized):
         return True
@@ -153,8 +165,25 @@ def is_c_drive_path(raw: str) -> bool:
     return False
 
 
+def _is_broad_forbidden_root(raw: str, resolved: Path) -> bool:
+    """Return True if a candidate allowed root is too broad (drive root or Rocko state root)."""
+    norm = raw.strip().replace("\\", "/")
+    if norm in ("/", "") or BARE_MNT_DRIVE_RE.match(norm) or BARE_WIN_DRIVE_RE.match(norm):
+        return True
+    res_norm = str(resolved).replace("\\", "/")
+    if res_norm in ("/", "") or BARE_MNT_DRIVE_RE.match(res_norm) or BARE_WIN_DRIVE_RE.match(res_norm):
+        return True
+    rocko_root = Path("/var/lib/agent-rocko").resolve(strict=False)
+    if resolved == rocko_root:
+        return True
+    ar_state = os.environ.get("AR_STATE_ROOT", "").strip()
+    if ar_state and resolved == Path(ar_state).resolve(strict=False):
+        return True
+    return False
+
+
 def get_allowed_roots() -> list[Path]:
-    """Return configured allowed workspace roots (excluding any C: paths)."""
+    """Return configured allowed workspace roots (excluding C:, drive roots, and Rocko internals)."""
     env_val = os.environ.get("ROCKO_IDE_ALLOWED_ROOTS", "").strip()
     raw_items: Iterable[str]
     if env_val:
@@ -173,7 +202,7 @@ def get_allowed_roots() -> list[Path]:
         except OSError:
             continue
         key = str(resolved)
-        if is_c_drive_path(key):
+        if is_c_drive_path(key) or _is_broad_forbidden_root(item, resolved):
             continue
         if key not in seen:
             seen.add(key)
@@ -182,7 +211,7 @@ def get_allowed_roots() -> list[Path]:
 
 
 def _check_sensitive_rocko_path(resolved: Path) -> None:
-    """Block sensitive Agent Rocko secret/auth internals."""
+    """Block sensitive Agent Rocko secret/auth/state/apps internals and Core source trees."""
     parts_lower = [part.lower() for part in resolved.parts]
     if "cli-sign-in.json" in parts_lower:
         raise IdeError(
@@ -191,21 +220,67 @@ def _check_sensitive_rocko_path(resolved: Path) -> None:
             status=403,
         )
 
-    rocko_root = Path("/var/lib/agent-rocko").resolve(strict=False)
-    if resolved == rocko_root:
+    # Never allow access to Agent Rocko Core source / install directories.
+    if "agentrocko" in parts_lower:
         raise IdeError(
             "path.forbidden",
-            "Cannot open /var/lib/agent-rocko root directly; choose a project subdirectory.",
+            "Access to Agent Rocko Core source or install directory is forbidden.",
             status=403,
         )
-    if resolved.is_relative_to(rocko_root):
-        rel_parts = resolved.relative_to(rocko_root).parts
-        if rel_parts and rel_parts[0].lower() in SENSITIVE_ROCKO_SUBPATHS:
+
+    for env_root_key in ("AGENT_ROCKO_ROOT", "AR_INSTALL_ROOT"):
+        env_root_val = os.environ.get(env_root_key, "").strip()
+        if env_root_val:
+            env_root = Path(env_root_val).resolve(strict=False)
+            if resolved == env_root or resolved.is_relative_to(env_root):
+                raise IdeError(
+                    "path.forbidden",
+                    "Access to Agent Rocko Core install directory is forbidden.",
+                    status=403,
+                )
+
+    # Never allow self-modification of this app's own install directory.
+    if resolved == APP_INSTALL_ROOT or resolved.is_relative_to(APP_INSTALL_ROOT):
+        raise IdeError(
+            "path.forbidden",
+            "Access to Rocko Code IDE's own install directory is forbidden.",
+            status=403,
+        )
+
+    # Protect Agent Rocko host state roots (allow only explicit workspaces/<project> subdirectories).
+    state_roots = [Path("/var/lib/agent-rocko").resolve(strict=False)]
+    ar_state = os.environ.get("AR_STATE_ROOT", "").strip()
+    if ar_state:
+        state_roots.append(Path(ar_state).resolve(strict=False))
+
+    for rocko_root in state_roots:
+        if resolved == rocko_root:
             raise IdeError(
                 "path.forbidden",
-                f"Access to protected Agent Rocko internal '{rel_parts[0]}' is forbidden.",
+                "Cannot open Agent Rocko state root directly; choose an authorized project workspace.",
                 status=403,
             )
+        if resolved.is_relative_to(rocko_root):
+            rel_parts = resolved.relative_to(rocko_root).parts
+            if not rel_parts:
+                raise IdeError(
+                    "path.forbidden",
+                    "Cannot open Agent Rocko state root directly; choose an authorized project workspace.",
+                    status=403,
+                )
+            first = rel_parts[0].lower()
+            if first in SENSITIVE_ROCKO_SUBPATHS or first != "workspaces":
+                raise IdeError(
+                    "path.forbidden",
+                    f"Access to protected Agent Rocko internal '{rel_parts[0]}' is forbidden.",
+                    status=403,
+                )
+            if len(rel_parts) == 1:
+                raise IdeError(
+                    "path.forbidden",
+                    "Cannot open the workspaces container directly; choose a project subdirectory.",
+                    status=403,
+                )
 
 
 def validate_workspace_root(raw_path: str) -> Path:
@@ -787,16 +862,29 @@ def make_unified_diff(
     return diff_text
 
 
-def ensure_safe_tmp_dir(data_dir: Path) -> Path:
-    """Create and return a temporary directory strictly off C: / /mnt/c."""
+def ensure_safe_tmp_dir(data_dir: Path, *, create: bool = True) -> Path:
+    """Return a temporary directory strictly off C: / /mnt/c; avoid mkdir when create=False."""
     candidate = (data_dir / "tmp").resolve(strict=False)
     if is_c_drive_path(str(candidate)):
         candidate = Path("/var/tmp/rocko-code-ide-tmp")
+    if not create:
+        if candidate.is_dir():
+            return candidate
+        for key in ("TMPDIR", "TEMP", "TMP"):
+            env_tmp = os.environ.get(key, "").strip()
+            if env_tmp and not is_c_drive_path(env_tmp):
+                env_path = Path(env_tmp).resolve(strict=False)
+                if env_path.is_dir() and not is_c_drive_path(str(env_path)):
+                    return env_path
+        var_tmp = Path("/var/tmp")
+        if var_tmp.is_dir():
+            return var_tmp
+        return candidate
     candidate.mkdir(parents=True, exist_ok=True)
     return candidate
 
 
-def resolve_data_dir(explicit: str | Path | None = None) -> Path:
+def resolve_data_dir(explicit: str | Path | None = None, *, create: bool = True) -> Path:
     """Resolve the app's persistent data directory."""
     if explicit is not None:
         base = Path(explicit)
@@ -817,5 +905,6 @@ def resolve_data_dir(explicit: str | Path | None = None) -> Path:
             "App data directory must not reside on C: or /mnt/c.",
             status=403,
         )
-    base.mkdir(parents=True, exist_ok=True)
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
     return base

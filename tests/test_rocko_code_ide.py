@@ -123,7 +123,7 @@ class TestManifestAndStaticContracts(unittest.TestCase):
         self.assertEqual(m["schema_version"], 1)
         self.assertEqual(m["app_id"], "rocko-code-ide")
         self.assertEqual(m["name"], "Rocko Code IDE")
-        self.assertEqual(m["version"], "0.1.2")
+        self.assertEqual(m["version"], "0.1.3")
         self.assertEqual(m["tier"], 2)
         self.assertEqual(m["uses_rocko_components"], [])
         self.assertIs(m["isolate_from_shared"], True)

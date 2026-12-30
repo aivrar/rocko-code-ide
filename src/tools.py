@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -27,6 +28,7 @@ try:
         detect_language,
         file_mutation_lock,
         get_allowed_roots,
+        guarded_write_target,
         make_unified_diff,
         normalize_rel_path,
         read_utf8_file,
@@ -55,6 +57,7 @@ except ImportError:
         detect_language,
         file_mutation_lock,
         get_allowed_roots,
+        guarded_write_target,
         make_unified_diff,
         normalize_rel_path,
         read_utf8_file,
@@ -388,35 +391,38 @@ def tool_file_write(
     actor = _resolve_actor(args, default_actor)
 
     ws, root = _require_active_workspace(store)
-    norm_rel, target = resolve_workspace_path(root, raw_rel, allow_empty=False, forbid_git=True)
+    if create_parents:
+        if root != Path(ws["path"]):
+            raise IdeError("path.symlink", "Workspace root changed since opening.", status=403)
+        norm_rel = normalize_rel_path(raw_rel)
+        target = root / norm_rel
+    else:
+        norm_rel, target = resolve_workspace_path(root, raw_rel)
 
     for _attempt in range(2):
-        with file_mutation_lock(data_dir, target):
-            norm_rel, current_target = resolve_workspace_path(
-                root, raw_rel, allow_empty=False, forbid_git=True
-            )
-            if current_target != target:
-                target = current_target
-                continue
-
-            if target.exists() and target.is_dir():
-                raise IdeError("file.is_directory", f"Cannot write over directory: {norm_rel}", status=400)
-
-            if not target.parent.exists():
-                if not create_parents:
+        guard = (
+            guarded_write_target(root, norm_rel, mkdir=not expected_sha)
+            if create_parents else nullcontext(target)
+        )
+        with file_mutation_lock(data_dir, target), guard as entry:
+            if not create_parents:
+                norm_rel, current_target = resolve_workspace_path(root, raw_rel)
+                if current_target != target:
+                    target = current_target
+                    continue
+                if not target.parent.exists():
                     raise IdeError(
                         "file.parent_missing",
                         f"Parent directory does not exist for '{norm_rel}'. Set create_parents=true to create it.",
                         status=404,
                     )
-                target.parent.mkdir(parents=True, exist_ok=True)
 
-            created = not target.exists()
+            created = entry is None or not os.path.lexists(entry)
             previous_text = ""
             previous_sha = ""
 
             if not created:
-                previous_text, _prev_raw, previous_sha = read_utf8_file(target)
+                previous_text, _prev_raw, previous_sha = read_utf8_file(entry)
                 if expected_sha and expected_sha != previous_sha:
                     preview = make_unified_diff(
                         norm_rel,
@@ -448,7 +454,7 @@ def tool_file_write(
                     diff_preview=preview,
                 )
 
-            raw_bytes, new_sha = atomic_write_utf8(target, content)
+            raw_bytes, new_sha = atomic_write_utf8(entry, content)
             diff_text = make_unified_diff(norm_rel, previous_text, content)
             line_count = len(content.splitlines()) if content else 0
 

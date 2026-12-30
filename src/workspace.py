@@ -122,7 +122,7 @@ class IdeError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
-        self.status = status
+        self.status = 409 if code == "file.conflict" else status
         self.current_revision = current_revision
         self.current_sha256 = current_sha256
         self.diff_preview = diff_preview
@@ -468,6 +468,72 @@ def resolve_workspace_path(
     return norm, resolved
 
 
+@contextmanager
+def guarded_write_target(root: Path, rel_path: str, *, mkdir: bool) -> Iterator[Path | None]:
+    """Validate before creating anything. Keep Linux I/O pinned to the checked parent."""
+    parts = normalize_rel_path(rel_path).split("/")
+    if len(parts) - 1 > 32 or any(
+        len(os.fsencode(p)) > 255 or ":" in p or p.endswith((" ", ".")) for p in parts
+    ):
+        raise IdeError("path.invalid", "Invalid component or more than 32 parent directories.")
+    target = root.joinpath(*parts)
+    _check_forbidden_git_path(target, root)
+    prefix = root
+    for part in parts:
+        prefix = prefix / part
+        _check_sensitive_rocko_path(prefix)
+
+    fd = None
+    cursor = root
+    try:
+        try:
+            # A directory handle prevents a swapped prefix from redirecting later operations.
+            if Path("/proc/self/fd").is_dir() and hasattr(os, "O_NOFOLLOW"):
+                flags = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", os.O_RDONLY)
+                fd = os.open(root, flags)
+                cursor = Path(f"/proc/self/fd/{fd}")
+            for index, part in enumerate(parts):
+                if cursor.resolve(strict=True) != root.joinpath(*parts[:index]):
+                    raise IdeError("path.outside_workspace", "Write parent changed.", status=403)
+                entry = cursor / part
+                leaf = index == len(parts) - 1
+                try:
+                    info = entry.lstat()
+                except FileNotFoundError:
+                    if leaf:
+                        break
+                    if not mkdir:
+                        entry = None
+                        break
+                    try:
+                        entry.mkdir()
+                    except FileExistsError:
+                        pass
+                    info = entry.lstat()
+                attributes = getattr(info, "st_file_attributes", 0)
+                if stat.S_ISLNK(info.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise IdeError("path.symlink", "Links are forbidden with create_parents.", status=403)
+                if leaf:
+                    if stat.S_ISDIR(info.st_mode):
+                        raise IdeError("file.is_directory", f"Cannot write over directory: {rel_path}")
+                    break
+                if not stat.S_ISDIR(info.st_mode):
+                    raise IdeError("path.not_dir", f"Not a directory: {part}")
+                if fd is not None:
+                    child = os.open(part, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                    cursor = Path(f"/proc/self/fd/{fd}")
+                else:
+                    cursor = entry
+        except OSError as exc:
+            raise IdeError("path.invalid", f"Cannot prepare write path: {exc}", status=403) from exc
+        yield entry
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def _get_thread_lock(key: str) -> threading.Lock:
     with _THREAD_LOCKS_GUARD:
         lock = _THREAD_LOCKS.get(key)
@@ -540,7 +606,7 @@ def detect_language(rel_path: str) -> str:
 
 def _open_regular_file(path: Path) -> tuple[int, os.stat_result]:
     """Open path non-blockingly and verify via fstat that it is a regular file."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(path), flags)
     except FileNotFoundError as exc:
@@ -550,7 +616,7 @@ def _open_regular_file(path: Path) -> tuple[int, os.stat_result]:
     except OSError as exc:
         if exc.errno == errno.ENXIO:
             try:
-                st_check = os.stat(path)
+                st_check = os.lstat(path)
                 if not stat.S_ISREG(st_check.st_mode):
                     raise IdeError(
                         "file.not_regular",
@@ -801,7 +867,10 @@ def atomic_write_utf8(target: Path, content: str) -> tuple[bytes, str]:
     parent = target.parent
     existing_mode: int | None = None
     try:
-        existing_mode = stat.S_IMODE(os.stat(target).st_mode)
+        mode = target.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            raise IdeError("path.symlink", "Cannot replace a symlink.", status=403)
+        existing_mode = stat.S_IMODE(mode)
     except FileNotFoundError:
         existing_mode = None
     except OSError as exc:

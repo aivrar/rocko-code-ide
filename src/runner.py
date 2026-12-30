@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import base64
+from collections import deque
 import fnmatch
 import json
 import os
@@ -231,8 +232,156 @@ FORBIDDEN_RUFF_FLAGS = frozenset(
     }
 )
 
+SAFE_GIT_CONFIG_ARGS = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "diff.external=",
+)
+
+GIT_DIFF_SUBCOMMANDS = frozenset({"diff", "show", "log"})
+
+
+def _harden_git_subcommand_args(git_args: list[str]) -> list[str]:
+    """Append --no-ext-diff --no-textconv immediately after diff/show/log so -c diff.external= never breaks diffs."""
+    if git_args and git_args[0].strip().lower() in GIT_DIFF_SUBCOMMANDS:
+        return [git_args[0], "--no-ext-diff", "--no-textconv", *git_args[1:]]
+    return list(git_args)
+
+ALLOWED_CARGO_SUBCOMMANDS = frozenset(
+    {
+        "check",
+        "test",
+        "clippy",
+        "metadata",
+        "tree",
+        "version",
+        "--version",
+        "-v",
+        "-V",
+    }
+)
+
+FORBIDDEN_CARGO_LONG_FLAGS = frozenset(
+    {
+        "--config",
+        "--target-dir",
+        "--out-dir",
+        "--manifest-path",
+        "--rustc-wrapper",
+        "--rustc-workspace-wrapper",
+        "--fix",
+        "--allow-dirty",
+        "--allow-staged",
+        "--exec",
+    }
+)
+
+ALLOWED_GO_SUBCOMMANDS = frozenset(
+    {
+        "test",
+        "vet",
+        "list",
+        "version",
+        "env",
+        "doc",
+    }
+)
+
+FORBIDDEN_GO_FLAGS = frozenset(
+    {
+        "exec",
+        "toolexec",
+        "vettool",
+        "o",
+        "output",
+        "c",
+        "overlay",
+        "modfile",
+        "workfile",
+        "pkgdir",
+        "ldflags",
+        "gcflags",
+        "asmflags",
+        "gccgoflags",
+        "compiler",
+        "buildvcs",
+        "cpuprofile",
+        "memprofile",
+        "blockprofile",
+        "mutexprofile",
+        "coverprofile",
+        "trace",
+        "outputdir",
+    }
+)
+
+ALLOWED_RUSTC_FLAGS_NO_VAL = frozenset(
+    {
+        "--version",
+        "-V",
+        "-v",
+        "--verbose",
+        "--help",
+        "-h",
+    }
+)
+
+ALLOWED_RUSTC_FLAGS_WITH_VAL = frozenset(
+    {
+        "--explain",
+        "--print",
+    }
+)
+
+ALLOWED_RUSTC_PRINT_VALUES = frozenset(
+    {
+        "cfg",
+        "target-list",
+        "crate-name",
+        "calling-conventions",
+        "target-cpus",
+        "target-features",
+    }
+)
+
+SAFE_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TZ",
+        "USER",
+        "LOGNAME",
+        "COLORTERM",
+        "NO_COLOR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+    }
+)
+
+WINDOWS_SAFE_ENV_KEYS = frozenset(
+    {
+        "SYSTEMROOT",
+        "COMSPEC",
+        "WINDIR",
+        "PATHEXT",
+        "SYSTEMDRIVE",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+    }
+)
+
 MAX_CAPTURE_BYTES = 65536
 MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+MAX_WALK_FILES = 20_000
+DEFAULT_SEARCH_TIMEOUT_SECONDS = 25.0
 MAX_PREVIEW_CHARS = 300
 MAX_GIT_DIFF_CHARS = 120000
 MAX_RG_CAPTURE_BYTES = 2 * 1024 * 1024
@@ -280,16 +429,56 @@ class _SubprocessResult(tuple):
 
 
 def build_safe_env(data_dir: Path, *, read_only: bool = False) -> tuple[dict[str, str], Path]:
-    """Build subprocess environment with TMPDIR/TEMP/TMP strictly pinned off C:."""
+    """Build a minimal allow-listed subprocess environment with caches & TMP strictly off C:."""
     tmp_dir = ensure_safe_tmp_dir(data_dir, create=not read_only)
-    env = dict(os.environ)
+    if os.name == "nt":
+        allowed_upper = {k.upper() for k in (SAFE_ENV_KEYS | WINDOWS_SAFE_ENV_KEYS)}
+        env = {k: v for k, v in os.environ.items() if k.upper() in allowed_upper}
+    else:
+        env = {k: v for k, v in os.environ.items() if k in SAFE_ENV_KEYS}
+
+    if not any(k.upper() == "PATH" for k in env):
+        env["PATH"] = os.defpath
+
+    subdirs = {
+        "home": tmp_dir / "home",
+        "xdg_cache": tmp_dir / "xdg-cache",
+        "xdg_config": tmp_dir / "xdg-config",
+        "cargo_home": tmp_dir / "cargo",
+        "gopath": tmp_dir / "gopath",
+        "gomodcache": tmp_dir / "gomodcache",
+        "npm_cache": tmp_dir / "npm-cache",
+        "pycache": tmp_dir / "pycache",
+    }
+    if not read_only:
+        for subdir in subdirs.values():
+            subdir.mkdir(parents=True, exist_ok=True)
+
     tmp_str = str(tmp_dir)
-    env["TMPDIR"] = tmp_str
-    env["TEMP"] = tmp_str
-    env["TMP"] = tmp_str
-    env["PYTHONUNBUFFERED"] = "1"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.update(
+        {
+            "HOME": str(subdirs["home"]),
+            "XDG_CACHE_HOME": str(subdirs["xdg_cache"]),
+            "XDG_CONFIG_HOME": str(subdirs["xdg_config"]),
+            "CARGO_HOME": str(subdirs["cargo_home"]),
+            "GOPATH": str(subdirs["gopath"]),
+            "GOMODCACHE": str(subdirs["gomodcache"]),
+            "NPM_CONFIG_CACHE": str(subdirs["npm_cache"]),
+            "PYTHONPYCACHEPREFIX": str(subdirs["pycache"]),
+            "TMPDIR": tmp_str,
+            "TEMP": tmp_str,
+            "TMP": tmp_str,
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+    )
+    if os.name == "nt":
+        env["USERPROFILE"] = str(subdirs["home"])
+        env["LOCALAPPDATA"] = str(subdirs["xdg_cache"])
+        env["APPDATA"] = str(subdirs["xdg_config"])
     return env, tmp_dir
 
 
@@ -699,14 +888,38 @@ def _check_single_path_candidate(val: str, root_resolved: Path, orig_arg: str) -
         _check_sensitive_rocko_path(resolved)
         return
 
-    # Check existing relative paths or symlinks inside workspace_root to block symlink escapes.
+    # Check relative paths containing separators or matching any existing/symlinked ancestor
+    # so symlinks pointing outside workspace cannot be bypassed via non-existent children.
     if not norm.startswith("-"):
-        candidate = root_resolved / norm
-        try:
-            exists_or_link = candidate.is_symlink() or candidate.exists()
-        except OSError:
-            exists_or_link = False
-        if exists_or_link:
+        has_sep = "/" in norm
+        cursor = root_resolved
+        ancestor_hit = False
+        for part in Path(norm).parts:
+            cursor = cursor / part
+            try:
+                if cursor.is_symlink():
+                    ancestor_hit = True
+                    link_resolved = cursor.resolve(strict=False)
+                    if link_resolved != root_resolved and not link_resolved.is_relative_to(root_resolved):
+                        raise IdeError(
+                            "command.disallowed",
+                            f"Symlink argument '{orig_arg}' escapes the active workspace.",
+                            status=403,
+                        )
+                    _check_sensitive_rocko_path(link_resolved)
+                elif cursor.exists():
+                    ancestor_hit = True
+            except IdeError:
+                raise
+            except (OSError, RuntimeError) as exc:
+                raise IdeError(
+                    "command.disallowed",
+                    f"Unresolvable path argument '{orig_arg}': {exc}",
+                    status=403,
+                ) from exc
+
+        if has_sep or ancestor_hit or norm.lower() == "cli-sign-in.json":
+            candidate = root_resolved / norm
             try:
                 resolved = candidate.resolve(strict=False)
             except (OSError, RuntimeError) as exc:
@@ -724,6 +937,38 @@ def _check_single_path_candidate(val: str, root_resolved: Path, orig_arg: str) -
             _check_sensitive_rocko_path(resolved)
 
 
+def _check_arg_value(val: str, root_resolved: Path, orig_arg: str) -> None:
+    """Validate a path-like value plus both sides of colon/:: delimited args (pytest node IDs, git rev:path)."""
+    if not val:
+        return
+    _check_single_path_candidate(val, root_resolved, orig_arg)
+    if "::" in val:
+        lhs, rhs = val.split("::", 1)
+        if lhs:
+            _check_single_path_candidate(lhs, root_resolved, orig_arg)
+        if rhs:
+            for segment in rhs.split("::"):
+                if segment:
+                    _check_single_path_candidate(segment, root_resolved, orig_arg)
+    elif ":" in val:
+        if WINDOWS_DRIVE_RE.match(val):
+            tail = val[2:]
+            if ":" in tail:
+                colon_idx = tail.index(":")
+                lhs = val[: 2 + colon_idx]
+                rhs = tail[colon_idx + 1 :]
+                if lhs:
+                    _check_single_path_candidate(lhs, root_resolved, orig_arg)
+                if rhs:
+                    _check_single_path_candidate(rhs, root_resolved, orig_arg)
+        else:
+            lhs, rhs = val.split(":", 1)
+            if lhs:
+                _check_single_path_candidate(lhs, root_resolved, orig_arg)
+            if rhs:
+                _check_single_path_candidate(rhs, root_resolved, orig_arg)
+
+
 def _validate_workspace_arg_paths(args: list[str], workspace_root: Path) -> None:
     """Validate that no command argument or option value resolves outside workspace_root."""
     root_resolved = workspace_root.resolve(strict=True)
@@ -739,7 +984,7 @@ def _validate_workspace_arg_paths(args: list[str], workspace_root: Path) -> None
             )
         if stripped.startswith("-") and "=" in stripped:
             _flag, val = stripped.split("=", 1)
-            _check_single_path_candidate(val, root_resolved, arg)
+            _check_arg_value(val, root_resolved, arg)
             continue
         if stripped.startswith("-") and not stripped.startswith("--") and len(stripped) > 2:
             tail = stripped[2:]
@@ -747,16 +992,14 @@ def _validate_workspace_arg_paths(args: list[str], workspace_root: Path) -> None
                 tail.startswith(("/", "\\", "~", "."))
                 or bool(WINDOWS_DRIVE_RE.match(tail))
                 or ".." in tail
+                or "/" in tail
+                or "\\" in tail
+                or ":" in tail
             ):
-                _check_single_path_candidate(tail, root_resolved, arg)
+                _check_arg_value(tail, root_resolved, arg)
             continue
         if not stripped.startswith("-"):
-            _check_single_path_candidate(stripped, root_resolved, arg)
-            # Also inspect git rev:path syntax (e.g. HEAD:../secret) when not a Windows drive.
-            if ":" in stripped and not WINDOWS_DRIVE_RE.match(stripped):
-                _lhs, rhs = stripped.split(":", 1)
-                if rhs:
-                    _check_single_path_candidate(rhs, root_resolved, arg)
+            _check_arg_value(stripped, root_resolved, arg)
 
 
 def _validate_git_args(
@@ -794,7 +1037,15 @@ def _validate_git_args(
                 f"Git subcommand '{arg}' is not permitted in command_run.",
                 status=403,
             )
-        if require_subcommand and subcommand is None and not tok.startswith("-"):
+        if require_subcommand and subcommand is None:
+            if tok.startswith("-"):
+                if lower not in ("--version", "-v"):
+                    raise IdeError(
+                        "command.disallowed",
+                        f"Git pre-subcommand option '{arg}' is not permitted in command_run.",
+                        status=403,
+                    )
+                continue
             subcommand = lower
             if subcommand not in ALLOWED_GIT_SUBCOMMANDS:
                 raise IdeError(
@@ -877,29 +1128,35 @@ def _validate_python_args(args: list[str], workspace_root: Path) -> None:
     while idx < len(args):
         tok = args[idx].strip()
         lower = tok.lower()
-        if (
-            tok in ("-c", "-i", "-")
-            or (tok.startswith("-c") and not tok.startswith("--"))
-            or (tok.startswith("-i") and not tok.startswith("--"))
-            or lower == "--command"
-            or lower.startswith("--command=")
-        ):
+        if tok == "-" or lower == "--command" or lower.startswith("--command="):
             raise IdeError(
                 "command.disallowed",
                 f"Inline or interactive python flag '{args[idx]}' is not permitted in command_run.",
                 status=403,
             )
-        if tok == "-m" or (tok.startswith("-m") and not tok.startswith("--")):
-            mod = tok[2:] if len(tok) > 2 else (args[idx + 1].strip() if idx + 1 < len(args) else "")
+        if tok == "-m":
+            mod = args[idx + 1].strip() if idx + 1 < len(args) else ""
             if mod not in ALLOWED_PYTHON_MODULES:
                 raise IdeError(
                     "command.disallowed",
                     f"Python module '-m {mod}' is not permitted in command_run.",
                     status=403,
                 )
-            if tok == "-m":
-                idx += 2
-                continue
+            _validate_workspace_arg_paths(args[:idx], workspace_root)
+            mod_args = args[idx + 2 :]
+            if mod == "pytest":
+                _validate_pytest_args(mod_args, workspace_root)
+            else:
+                _validate_workspace_arg_paths(mod_args, workspace_root)
+            return
+        if tok.startswith("-") and not tok.startswith("--"):
+            for ch in tok[1:]:
+                if ch in ("c", "i", "m"):
+                    raise IdeError(
+                        "command.disallowed",
+                        f"Inline, interactive, or clustered python flag '{args[idx]}' is not permitted in command_run.",
+                        status=403,
+                    )
         idx += 1
     _validate_workspace_arg_paths(args, workspace_root)
 
@@ -966,15 +1223,32 @@ def _validate_ruff_args(
 
 
 def _validate_pytest_args(args: list[str], workspace_root: Path) -> None:
+    bool_prefix_flags = frozenset({"v", "q", "x", "s", "l", "a", "f"})
     for arg in args:
         tok = arg.strip()
         lower = tok.lower()
+        clustered_forbidden = False
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            idx = 1
+            while idx < len(tok) and tok[idx] in bool_prefix_flags:
+                idx += 1
+            if idx < len(tok) and tok[idx] in ("c", "o"):
+                clustered_forbidden = True
         if (
             tok in ("-c", "-o")
             or (tok.startswith("-c") and not tok.startswith("--"))
+            or (tok.startswith("-o") and not tok.startswith("--"))
+            or clustered_forbidden
             or any(
                 lower == f or lower.startswith(f + "=")
-                for f in ("--rootdir", "--basetemp", "--junitxml", "--log-file", "--override-ini")
+                for f in (
+                    "--rootdir",
+                    "--basetemp",
+                    "--junitxml",
+                    "--log-file",
+                    "--override-ini",
+                    "--confcutdir",
+                )
             )
         ):
             raise IdeError(
@@ -982,6 +1256,154 @@ def _validate_pytest_args(args: list[str], workspace_root: Path) -> None:
                 f"pytest option '{arg}' is not permitted in command_run.",
                 status=403,
             )
+    _validate_workspace_arg_paths(args, workspace_root)
+
+
+def _validate_cargo_args(args: list[str], workspace_root: Path) -> None:
+    if not args:
+        raise IdeError(
+            "command.disallowed",
+            f"cargo requires an allow-listed subcommand: {sorted(ALLOWED_CARGO_SUBCOMMANDS)}",
+            status=403,
+        )
+    first = args[0].strip()
+    if first.startswith("+") or first not in ALLOWED_CARGO_SUBCOMMANDS:
+        raise IdeError(
+            "command.disallowed",
+            f"cargo subcommand or option '{args[0]}' is not permitted in command_run.",
+            status=403,
+        )
+    for arg in args[1:]:
+        tok = arg.strip()
+        lower = tok.lower()
+        if (
+            tok.startswith("+")
+            or tok in ("-Z", "-C", "-exec")
+            or (tok.startswith("-Z") and not tok.startswith("--"))
+            or (tok.startswith("-C") and not tok.startswith("--"))
+            or lower.startswith("-exec=")
+            or any(lower == f or lower.startswith(f + "=") for f in FORBIDDEN_CARGO_LONG_FLAGS)
+        ):
+            raise IdeError(
+                "command.disallowed",
+                f"cargo option '{arg}' is not permitted in command_run.",
+                status=403,
+            )
+    _validate_workspace_arg_paths(args, workspace_root)
+
+
+def _validate_go_args(args: list[str], workspace_root: Path) -> None:
+    if not args:
+        raise IdeError(
+            "command.disallowed",
+            f"go requires an allow-listed subcommand: {sorted(ALLOWED_GO_SUBCOMMANDS)}",
+            status=403,
+        )
+    subcmd = args[0].strip()
+    if subcmd not in ALLOWED_GO_SUBCOMMANDS:
+        raise IdeError(
+            "command.disallowed",
+            f"go subcommand '{args[0]}' is not permitted in command_run.",
+            status=403,
+        )
+    if subcmd == "env":
+        for arg in args[1:]:
+            tok = arg.strip()
+            if tok in ("-json", "--json"):
+                continue
+            if tok.startswith("-") or "=" in tok or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tok):
+                raise IdeError(
+                    "command.disallowed",
+                    f"go env option or assignment '{arg}' is not permitted in command_run.",
+                    status=403,
+                )
+        return
+    for arg in args[1:]:
+        tok = arg.strip()
+        if tok.startswith("-"):
+            flag_part = tok.lstrip("-")
+            flag_name = flag_part.split("=", 1)[0]
+            if (
+                flag_name == "C"
+                or flag_name.lower() in FORBIDDEN_GO_FLAGS
+                or (tok.startswith("-C") and not tok.startswith("--"))
+            ):
+                raise IdeError(
+                    "command.disallowed",
+                    f"go option '{arg}' is not permitted in command_run.",
+                    status=403,
+                )
+    _validate_workspace_arg_paths(args, workspace_root)
+
+
+def _validate_rustc_args(args: list[str], workspace_root: Path) -> None:
+    if not args:
+        raise IdeError(
+            "command.disallowed",
+            "rustc requires allow-listed read-only inspection flags in command_run.",
+            status=403,
+        )
+    idx = 0
+    while idx < len(args):
+        tok = args[idx].strip()
+        if not tok or tok.startswith("@"):
+            raise IdeError(
+                "command.disallowed",
+                f"rustc argument '{args[idx]}' is not permitted in command_run.",
+                status=403,
+            )
+        if tok in ALLOWED_RUSTC_FLAGS_NO_VAL:
+            idx += 1
+            continue
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag not in ALLOWED_RUSTC_FLAGS_WITH_VAL:
+                raise IdeError(
+                    "command.disallowed",
+                    f"rustc option '{args[idx]}' is not permitted in command_run.",
+                    status=403,
+                )
+            if flag == "--print" and val not in ALLOWED_RUSTC_PRINT_VALUES:
+                raise IdeError(
+                    "command.disallowed",
+                    f"rustc --print value '{val}' is not permitted in command_run.",
+                    status=403,
+                )
+            if flag == "--explain" and not re.fullmatch(r"E[0-9]{4}", val):
+                raise IdeError(
+                    "command.disallowed",
+                    f"rustc --explain code '{val}' is not permitted in command_run.",
+                    status=403,
+                )
+            idx += 1
+            continue
+        if tok in ALLOWED_RUSTC_FLAGS_WITH_VAL:
+            if idx + 1 >= len(args):
+                raise IdeError(
+                    "command.disallowed",
+                    f"rustc option '{tok}' requires a valid value.",
+                    status=403,
+                )
+            val = args[idx + 1].strip()
+            if tok == "--print" and val not in ALLOWED_RUSTC_PRINT_VALUES:
+                raise IdeError(
+                    "command.disallowed",
+                    f"rustc --print value '{val}' is not permitted in command_run.",
+                    status=403,
+                )
+            if tok == "--explain" and not re.fullmatch(r"E[0-9]{4}", val):
+                raise IdeError(
+                    "command.disallowed",
+                    f"rustc --explain code '{val}' is not permitted in command_run.",
+                    status=403,
+                )
+            idx += 2
+            continue
+        raise IdeError(
+            "command.disallowed",
+            f"rustc argument '{args[idx]}' is not permitted in command_run.",
+            status=403,
+        )
     _validate_workspace_arg_paths(args, workspace_root)
 
 
@@ -1012,7 +1434,7 @@ def run_bounded_command(
         argv = ["node", "--test", *extra]
     elif preset == "git_log":
         _validate_git_args(extra, workspace_root, require_subcommand=False)
-        argv = ["git", "log", "-n", "15", "--oneline", *extra]
+        argv = ["git", *SAFE_GIT_CONFIG_ARGS, "log", "--no-ext-diff", "--no-textconv", "-n", "15", "--oneline", *extra]
     elif preset == "python_check":
         _validate_workspace_arg_paths(extra, workspace_root)
         if extra:
@@ -1052,10 +1474,23 @@ def run_bounded_command(
             _validate_ruff_args(rest, workspace_root, require_subcommand=True)
         elif exe == "pytest":
             _validate_pytest_args(rest, workspace_root)
+        elif exe == "cargo":
+            _validate_cargo_args(rest, workspace_root)
+        elif exe == "go":
+            _validate_go_args(rest, workspace_root)
+        elif exe == "rustc":
+            _validate_rustc_args(rest, workspace_root)
         else:
-            _validate_workspace_arg_paths(rest, workspace_root)
-        resolved_exe = sys.executable if exe in ("python", "python3") else exe
-        argv = [resolved_exe, *rest]
+            raise IdeError(
+                "command.disallowed",
+                f"Executable '{exe}' is not permitted in command_run.",
+                status=403,
+            )
+        if exe == "git":
+            argv = ["git", *SAFE_GIT_CONFIG_ARGS, *_harden_git_subcommand_args(rest)]
+        else:
+            resolved_exe = sys.executable if exe in ("python", "python3") else exe
+            argv = [resolved_exe, *rest]
     else:
         raise IdeError("command.invalid_preset", f"Unsupported command preset: {preset}", status=400)
 
@@ -1261,8 +1696,16 @@ def _search_with_rg(
     read_only: bool = False,
 ) -> dict:
     root_resolved = workspace_root.resolve(strict=True)
+    deadline = time.monotonic() + DEFAULT_SEARCH_TIMEOUT_SECONDS
+    walk_state: dict[str, bool] = {"truncated": False}
     candidate_rels: list[str] = []
-    for rel, fpath in _iter_workspace_files(root_resolved, search_target):
+    for rel, fpath in _iter_workspace_files(
+        root_resolved,
+        search_target,
+        max_files=MAX_WALK_FILES,
+        deadline=deadline,
+        state=walk_state,
+    ):
         if not _matches_search_glob(rel, fpath.name, glob):
             continue
         try:
@@ -1279,7 +1722,7 @@ def _search_with_rg(
             "engine": "rg",
             "results": [],
             "total": 0,
-            "truncated": False,
+            "truncated": bool(walk_state["truncated"]),
         }
 
     base_argv = [
@@ -1296,8 +1739,7 @@ def _search_with_rg(
         base_argv.append("--ignore-case")
 
     results: list[dict] = []
-    truncated = False
-    deadline = time.monotonic() + 25.0
+    truncated = bool(walk_state["truncated"])
     rg_capture_limit = min(MAX_RG_CAPTURE_BYTES, max(512 * 1024, max_results * 4096))
 
     for batch in _chunk_paths_for_rg(candidate_rels):
@@ -1375,13 +1817,24 @@ def _search_with_rg(
     }
 
 
-def _iter_workspace_files(workspace_root: Path, target: Path) -> list[tuple[str, Path]]:
+def _iter_workspace_files(
+    workspace_root: Path,
+    target: Path,
+    *,
+    max_files: int = MAX_WALK_FILES,
+    deadline: float | None = None,
+    state: dict[str, bool] | None = None,
+) -> list[tuple[str, Path]]:
     root_resolved = workspace_root.resolve(strict=True)
     if not target.is_relative_to(root_resolved):
         try:
             target = target.resolve(strict=True)
         except OSError:
             return []
+
+    def _mark_truncated() -> None:
+        if state is not None:
+            state["truncated"] = True
 
     def _validate_file(fpath: Path) -> tuple[str, Path] | None:
         try:
@@ -1404,33 +1857,132 @@ def _iter_workspace_files(workspace_root: Path, target: Path) -> list[tuple[str,
             return None
         return norm_rel, resolved
 
-    if target.is_file() or target.is_symlink():
+    def _is_safe_internal_dir(dpath: Path) -> Path | None:
+        try:
+            resolved = dpath.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        if resolved != root_resolved and not resolved.is_relative_to(root_resolved):
+            return None
+        if resolved != root_resolved:
+            rel_parts = resolved.relative_to(root_resolved).parts
+            if any(p in SKIP_DIRS or p.lower() == ".git" for p in rel_parts):
+                return None
+        try:
+            _check_sensitive_rocko_path(resolved)
+        except IdeError:
+            return None
+        if not resolved.is_dir():
+            return None
+        return resolved
+
+    try:
+        is_target_file = target.is_file()
+    except OSError:
+        is_target_file = False
+    if is_target_file:
         item = _validate_file(target)
         return [item] if item is not None else []
 
-    files: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(str(target), followlinks=False):
-        current_dir = Path(dirpath)
-        kept_dirs: list[str] = []
-        for d in sorted(dirnames):
-            if d in SKIP_DIRS or d.lower() == ".git":
-                continue
-            dpath = current_dir / d
-            if dpath.is_symlink():
-                continue
-            try:
-                rel_d = dpath.relative_to(root_resolved).as_posix()
-                resolve_workspace_path(root_resolved, rel_d, allow_empty=False, forbid_git=True)
-            except (ValueError, IdeError):
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
+    start_resolved = _is_safe_internal_dir(target)
+    if start_resolved is None:
+        return []
 
-        for fname in sorted(filenames):
-            fpath = current_dir / fname
-            item = _validate_file(fpath)
-            if item is not None:
-                files.append(item)
+    visited_paths: set[Path] = {start_resolved}
+    visited_inodes: set[tuple[int, int]] = set()
+    try:
+        start_st = os.stat(start_resolved)
+        if start_st.st_ino:
+            visited_inodes.add((start_st.st_dev, start_st.st_ino))
+    except OSError:
+        pass
+
+    cap = max(1, int(max_files))
+    files: list[tuple[str, Path]] = []
+    # Queue real directories ahead of symlinked directories so canonical paths take precedence,
+    # while still traversing safe internal symlinked directories without cycles.
+    real_queue: deque[Path] = deque([target])
+    link_queue: deque[Path] = deque()
+
+    while real_queue or link_queue:
+        if deadline is not None and time.monotonic() >= deadline:
+            _mark_truncated()
+            break
+        if len(files) >= cap:
+            _mark_truncated()
+            break
+        current_dir = real_queue.popleft() if real_queue else link_queue.popleft()
+        try:
+            entries = sorted(os.scandir(str(current_dir)), key=lambda e: e.name)
+        except OSError:
+            continue
+
+        for entry in entries:
+            if deadline is not None and time.monotonic() >= deadline:
+                _mark_truncated()
+                return files
+            if len(files) >= cap:
+                _mark_truncated()
+                return files
+            name = entry.name
+            if name in SKIP_DIRS or name.lower() == ".git":
+                continue
+            entry_path = current_dir / name
+            try:
+                is_link = entry.is_symlink()
+            except OSError:
+                continue
+
+            if is_link:
+                resolved_dir = _is_safe_internal_dir(entry_path)
+                if resolved_dir is not None:
+                    dir_inode: tuple[int, int] | None = None
+                    try:
+                        st_d = os.stat(resolved_dir)
+                        if st_d.st_ino:
+                            dir_inode = (st_d.st_dev, st_d.st_ino)
+                    except OSError:
+                        dir_inode = None
+                    if resolved_dir in visited_paths or (
+                        dir_inode is not None and dir_inode in visited_inodes
+                    ):
+                        continue
+                    visited_paths.add(resolved_dir)
+                    if dir_inode is not None:
+                        visited_inodes.add(dir_inode)
+                    link_queue.append(entry_path)
+                    continue
+                item = _validate_file(entry_path)
+                if item is not None:
+                    files.append(item)
+            else:
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    resolved_dir = _is_safe_internal_dir(entry_path)
+                    if resolved_dir is None:
+                        continue
+                    dir_inode = None
+                    try:
+                        st_d = os.stat(resolved_dir)
+                        if st_d.st_ino:
+                            dir_inode = (st_d.st_dev, st_d.st_ino)
+                    except OSError:
+                        dir_inode = None
+                    if resolved_dir in visited_paths or (
+                        dir_inode is not None and dir_inode in visited_inodes
+                    ):
+                        continue
+                    visited_paths.add(resolved_dir)
+                    if dir_inode is not None:
+                        visited_inodes.add(dir_inode)
+                    real_queue.append(entry_path)
+                else:
+                    item = _validate_file(entry_path)
+                    if item is not None:
+                        files.append(item)
     return files
 
 
@@ -1442,11 +1994,25 @@ def _search_with_python(
     compiled: re.Pattern[str],
     glob: str | None,
     max_results: int,
+    max_files: int = MAX_WALK_FILES,
+    timeout_seconds: float = DEFAULT_SEARCH_TIMEOUT_SECONDS,
 ) -> dict:
     results: list[dict] = []
-    truncated = False
+    deadline = time.monotonic() + max(0.01, float(timeout_seconds))
+    walk_state: dict[str, bool] = {"truncated": False}
+    candidates = _iter_workspace_files(
+        workspace_root,
+        search_target,
+        max_files=max_files,
+        deadline=deadline,
+        state=walk_state,
+    )
+    truncated = bool(walk_state["truncated"])
 
-    for rel, fpath in _iter_workspace_files(workspace_root, search_target):
+    for rel, fpath in candidates:
+        if time.monotonic() >= deadline:
+            truncated = True
+            break
         if not _matches_search_glob(rel, fpath.name, glob):
             continue
         try:
@@ -1478,7 +2044,7 @@ def _search_with_python(
                     "preview": line[:MAX_PREVIEW_CHARS],
                 }
             )
-        if truncated:
+        if len(results) >= max_results:
             break
 
     return {
@@ -1500,7 +2066,7 @@ def _run_git(
     max_capture_bytes: int = MAX_CAPTURE_BYTES,
     read_only: bool = False,
 ) -> _SubprocessResult:
-    """Run Git strictly scoped to workspace_root with literal pathspecs."""
+    """Run Git strictly scoped to workspace_root with literal pathspecs and disabled repo hooks."""
     root_resolved = workspace_root.resolve(strict=True)
     parent = root_resolved.parent
     extra_env = {
@@ -1508,7 +2074,7 @@ def _run_git(
         "GIT_LITERAL_PATHSPECS": "1",
     }
     return _run_subprocess(
-        ["git", "--literal-pathspecs", *args],
+        ["git", *SAFE_GIT_CONFIG_ARGS, "--literal-pathspecs", *_harden_git_subcommand_args(args)],
         cwd=root_resolved,
         data_dir=data_dir,
         timeout_seconds=timeout_seconds,
@@ -2201,15 +2767,45 @@ def _verify_openvscode_argv(
     return _matches_openvscode_entrypoint(script_path, install_resolved, binary_resolved)
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if pid refers to a live process without sending Windows console signals."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _is_verified_openvscode_pid(
     pid: int, install_dir: Path, binary_path: Path, data_dir: Path, *, read_only: bool = False
 ) -> bool:
     """Verify pid is alive, non-zombie, and actually runs OpenVSCode Server from install_dir."""
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
+    if not _is_pid_alive(pid):
         return False
 
     install_resolved = install_dir.resolve(strict=False)

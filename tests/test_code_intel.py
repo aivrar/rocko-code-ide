@@ -1,4 +1,4 @@
-"""Unit tests for Rocko Code IDE v0.1.5 symbol_outline and refactor_preview tools."""
+"""Unit tests for Rocko Code IDE v0.1.6 symbol_outline, refactor_preview, and signal cleanup."""
 
 from __future__ import annotations
 
@@ -431,6 +431,229 @@ class TestSymbolOutlineAndRefactorPreview(BackendTestBase):
         )
         self.assertTrue(patched["ok"], patched)
         self.assertEqual(patched["replacements"], 2)
+
+    def test_wave10_symbol_outline_destructured_params_memo_asi_rust_lifetimes_and_python_blocks(self) -> None:
+        self.open_default_workspace()
+
+        # 1) JS/TS: destructured params, memo(() => { ... }), and ASI top-level declaration boundary
+        (self.workspace_dir / "components.tsx").write_text(
+            "export const VERSION = '1.0'\n"
+            "export function renderCard({ title, count }: { title: string; count: number }) {\n"
+            "  return `${title}: ${count}`;\n"
+            "}\n"
+            "export const MemoCard = memo(() => {\n"
+            "  return 1;\n"
+            "});\n"
+            "export const MemoPropsCard = memo(({ a, b }) => {\n"
+            "  return a + b;\n"
+            "});\n"
+            "export class Panel {\n"
+            "  draw({ width, height }) {\n"
+            "    return width * height;\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        ts_res = self._call_checked("symbol_outline", {"rel_path": "components.tsx"}, read_only=True)
+        self.assertTrue(ts_res["ok"], ts_res)
+        ts_by_name = {s["name"]: s for s in ts_res["symbols"]}
+        self.assertEqual((ts_by_name["VERSION"]["line"], ts_by_name["VERSION"]["end_line"]), (1, 1))
+        self.assertEqual((ts_by_name["renderCard"]["line"], ts_by_name["renderCard"]["end_line"]), (2, 4))
+        self.assertEqual((ts_by_name["MemoCard"]["line"], ts_by_name["MemoCard"]["end_line"]), (5, 7))
+        self.assertEqual((ts_by_name["MemoPropsCard"]["line"], ts_by_name["MemoPropsCard"]["end_line"]), (8, 10))
+        self.assertEqual((ts_by_name["Panel"]["line"], ts_by_name["Panel"]["end_line"]), (11, 15))
+        self.assertEqual((ts_by_name["draw"]["line"], ts_by_name["draw"]["end_line"]), (12, 14))
+        self.assertEqual(ts_by_name["draw"]["parent"], "Panel")
+
+        # 2) Rust: lifetimes ('a) vs char literals ('{', '\''), and impl<'a> Lexer { ... }
+        (self.workspace_dir / "lexer.rs").write_text(
+            "pub struct Lexer<'a> {\n"
+            "    src: &'a str,\n"
+            "}\n"
+            "impl<'a> Lexer<'a> {\n"
+            "    pub fn is_open(&self, c: char) -> bool {\n"
+            "        c == '{' || c == '\\''\n"
+            "    }\n"
+            "    pub fn slice(&self) -> &'a str {\n"
+            "        self.src\n"
+            "    }\n"
+            "}\n"
+            "impl<'a> SimpleLexer {\n"
+            "    pub fn reset(&mut self) {\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rs_res = self._call_checked("symbol_outline", {"rel_path": "lexer.rs"}, read_only=True)
+        self.assertTrue(rs_res["ok"], rs_res)
+        rs_by_name = {s["name"]: s for s in rs_res["symbols"]}
+        self.assertEqual((rs_by_name["Lexer"]["line"], rs_by_name["Lexer"]["end_line"]), (1, 3))
+        self.assertEqual(rs_by_name["is_open"]["kind"], "method")
+        self.assertEqual(rs_by_name["is_open"]["parent"], "Lexer")
+        self.assertEqual((rs_by_name["is_open"]["line"], rs_by_name["is_open"]["end_line"]), (5, 7))
+        self.assertEqual(rs_by_name["slice"]["kind"], "method")
+        self.assertEqual(rs_by_name["slice"]["parent"], "Lexer")
+        self.assertEqual((rs_by_name["slice"]["line"], rs_by_name["slice"]["end_line"]), (8, 10))
+        self.assertEqual(rs_by_name["reset"]["kind"], "method")
+        self.assertEqual(rs_by_name["reset"]["parent"], "SimpleLexer")
+        self.assertEqual((rs_by_name["reset"]["line"], rs_by_name["reset"]["end_line"]), (13, 14))
+
+        # 3) Python: If / Try / Except / Else / Finally / With traversal preserving parent
+        (self.workspace_dir / "compat.py").write_text(
+            "import os\n"
+            "if os.name == 'nt':\n"
+            "    def win_helper():\n"
+            "        return 1\n"
+            "else:\n"
+            "    def posix_helper():\n"
+            "        return 2\n"
+            "try:\n"
+            "    def fast_path():\n"
+            "        return 3\n"
+            "except Exception:\n"
+            "    def fallback_path():\n"
+            "        return 4\n"
+            "else:\n"
+            "    def ok_path():\n"
+            "        return 5\n"
+            "finally:\n"
+            "    def cleanup_path():\n"
+            "        return 6\n"
+            "class Runner:\n"
+            "    with open('x') as _f:\n"
+            "        def run_inside_with(self):\n"
+            "            return 7\n",
+            encoding="utf-8",
+        )
+        py_res = self._call_checked("symbol_outline", {"rel_path": "compat.py"}, read_only=True)
+        self.assertTrue(py_res["ok"], py_res)
+        py_pairs = {(s["kind"], s["name"], s["parent"]) for s in py_res["symbols"]}
+        for expected in (
+            ("function", "win_helper", ""),
+            ("function", "posix_helper", ""),
+            ("function", "fast_path", ""),
+            ("function", "fallback_path", ""),
+            ("function", "ok_path", ""),
+            ("function", "cleanup_path", ""),
+            ("class", "Runner", ""),
+            ("method", "run_inside_with", "Runner"),
+        ):
+            self.assertIn(expected, py_pairs)
+
+    def test_wave10_sigterm_kills_active_child_process_tree_zero_orphans(self) -> None:
+        import signal
+        import sys
+        import time
+
+        self.open_default_workspace()
+        src_dir = Path(__file__).resolve().parents[1] / "src"
+
+        if os.name == "posix":
+            # Live POSIX integration test: worker runs _run_subprocess spawning a child that spawns a
+            # grandchild sleeper; sending SIGTERM to worker must kill BOTH child AND grandchild cleanly!
+            pid_file = self.workspace_dir / "grandchild.pid"
+            grandchild_script = self.workspace_dir / "spawn_tree.py"
+            grandchild_script.write_text(
+                "import subprocess, sys, time\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"open({str(pid_file)!r}, 'w').write(str(gc.pid))\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            worker_code = (
+                f"import sys; from pathlib import Path; sys.path.insert(0, {str(src_dir)!r})\n"
+                "import runner\n"
+                f"runner._run_subprocess([sys.executable, {str(grandchild_script)!r}], "
+                f"cwd=Path({str(self.workspace_dir)!r}), data_dir=Path({str(self.data_dir)!r}), timeout_seconds=30)\n"
+            )
+            worker = subprocess.Popen([sys.executable, "-c", worker_code])
+            try:
+                deadline = time.monotonic() + 10.0
+                while not pid_file.is_file() or not pid_file.read_text(encoding="utf-8").strip():
+                    if time.monotonic() > deadline:
+                        self.fail("Grandchild PID file was not written in time")
+                    time.sleep(0.05)
+                gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                worker.send_signal(signal.SIGTERM)
+                worker.wait(timeout=5.0)
+                # Poll briefly for grandchild exit (must NOT survive as an orphan!)
+                alive = True
+                for _ in range(30):
+                    try:
+                        os.kill(gc_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    except PermissionError:
+                        alive = True
+                    time.sleep(0.05)
+                if alive:
+                    try:
+                        os.kill(gc_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                self.assertFalse(alive, f"Grandchild PID {gc_pid} escaped as orphan after worker SIGTERM!")
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait(timeout=2.0)
+        else:
+            # Windows verification: verify signal handler installation, active child registration, and
+            # _terminate_active_children invoking _terminate_process_tree on SIGTERM before exiting.
+            if __package__:
+                from .test_rocko_code_ide import ide_runner
+            else:
+                from test_rocko_code_ide import ide_runner
+
+            installed: dict[int, object] = {}
+            orig_signal = signal.signal
+
+            def fake_signal(sig, handler):
+                prev = installed.get(sig, signal.SIG_DFL)
+                installed[sig] = handler
+                return prev
+
+            orig_popen = subprocess.Popen
+            real_wait = orig_popen.wait
+            terminated: list[int] = []
+
+            def fake_terminate(proc):
+                terminated.append(proc.pid)
+                proc.kill()
+                real_wait(proc, timeout=2.0)
+
+            child_script = self.workspace_dir / "sleep_short.py"
+            child_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+            captured_proc: list[subprocess.Popen] = []
+
+            def intercept_popen(*a, **kw):
+                p = orig_popen(*a, **kw)
+                captured_proc.append(p)
+                return p
+
+            def trigger_sigterm_wait(self_proc, timeout=None):
+                handler = installed.get(signal.SIGTERM)
+                self.assertTrue(callable(handler), "SIGTERM handler must be installed during _run_subprocess")
+                self.assertIn(self_proc.pid, ide_runner._ACTIVE_CHILDREN)
+                handler(signal.SIGTERM, None)
+
+            with mock.patch.object(ide_runner.signal, "signal", side_effect=fake_signal), \
+                 mock.patch.object(ide_runner, "_terminate_process_tree", side_effect=fake_terminate), \
+                 mock.patch.object(orig_popen, "wait", trigger_sigterm_wait), \
+                 mock.patch.object(ide_runner.subprocess, "Popen", side_effect=intercept_popen):
+                with self.assertRaises(SystemExit) as cm:
+                    ide_runner._run_subprocess(
+                        [sys.executable, str(child_script)],
+                        cwd=self.workspace_dir,
+                        data_dir=self.data_dir,
+                        timeout_seconds=10,
+                    )
+            self.assertEqual(cm.exception.code, 128 + int(signal.SIGTERM))
+            self.assertTrue(captured_proc)
+            self.assertIn(captured_proc[0].pid, terminated)
+            self.assertNotIn(captured_proc[0].pid, ide_runner._ACTIVE_CHILDREN)
+            self.assertIsNotNone(captured_proc[0].poll())
 
 
 if __name__ == "__main__":

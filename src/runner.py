@@ -624,6 +624,41 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
+_ACTIVE_CHILDREN_LOCK = threading.Lock()
+_ACTIVE_CHILDREN: dict[int, subprocess.Popen[bytes]] = {}
+_SIGNAL_CLEANUP_IN_PROGRESS = False
+
+
+def _register_active_child(proc: subprocess.Popen[bytes]) -> None:
+    with _ACTIVE_CHILDREN_LOCK:
+        _ACTIVE_CHILDREN[proc.pid] = proc
+
+
+def _unregister_active_child(proc: subprocess.Popen[bytes]) -> None:
+    with _ACTIVE_CHILDREN_LOCK:
+        _ACTIVE_CHILDREN.pop(proc.pid, None)
+
+
+def _terminate_active_children() -> None:
+    """Terminate every active child process group (safe from SIGTERM/SIGINT handlers)."""
+    global _SIGNAL_CLEANUP_IN_PROGRESS
+    if _SIGNAL_CLEANUP_IN_PROGRESS:
+        return
+    _SIGNAL_CLEANUP_IN_PROGRESS = True
+    try:
+        # Snapshot without blocking on lock in case signal arrived during lock acquisition.
+        procs = list(_ACTIVE_CHILDREN.values())
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    _terminate_process_tree(proc)
+            except Exception:
+                pass
+            _ACTIVE_CHILDREN.pop(proc.pid, None)
+    finally:
+        _SIGNAL_CLEANUP_IN_PROGRESS = False
+
+
 def _run_subprocess(
     argv: list[str],
     *,
@@ -660,148 +695,180 @@ def _run_subprocess(
     elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
+    prev_handlers: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_cancel_signal(signum: int, _frame: object) -> None:
+            _terminate_active_children()
+            if signum == getattr(signal, "SIGINT", -1):
+                raise KeyboardInterrupt()
+            raise SystemExit(128 + int(signum))
+
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_cancel_signal)
+            except (ValueError, OSError):
+                pass
+
+    proc: subprocess.Popen[bytes] | None = None
     try:
-        proc = subprocess.Popen(argv, **popen_kwargs)
-    except FileNotFoundError as exc:
-        raise IdeError(
-            "command.not_found",
-            f"Executable not found: {argv[0]}",
-            status=404,
-        ) from exc
-    except OSError as exc:
-        raise IdeError("command.exec_failed", f"Subprocess execution failed: {exc}", status=500) from exc
-
-    out_buf = bytearray()
-    err_buf = bytearray()
-    out_trunc = False
-    err_trunc = False
-
-    if os.name == "posix":
-        sel = selectors.DefaultSelector()
         try:
-            assert proc.stdout is not None and proc.stderr is not None
-            for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
-                os.set_blocking(stream.fileno(), False)
-                sel.register(stream, selectors.EVENT_READ, tag)
+            proc = subprocess.Popen(argv, **popen_kwargs)
+        except FileNotFoundError as exc:
+            raise IdeError(
+                "command.not_found",
+                f"Executable not found: {argv[0]}",
+                status=404,
+            ) from exc
+        except OSError as exc:
+            raise IdeError("command.exec_failed", f"Subprocess execution failed: {exc}", status=500) from exc
 
-            while sel.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                events = sel.select(timeout=remaining)
-                if not events:
-                    if time.monotonic() >= deadline:
+        _register_active_child(proc)
+
+        out_buf = bytearray()
+        err_buf = bytearray()
+        out_trunc = False
+        err_trunc = False
+
+        if os.name == "posix":
+            sel = selectors.DefaultSelector()
+            try:
+                assert proc.stdout is not None and proc.stderr is not None
+                for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
+                    os.set_blocking(stream.fileno(), False)
+                    sel.register(stream, selectors.EVENT_READ, tag)
+
+                while sel.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         timed_out = True
                         break
-                    continue
-                for key, _mask in events:
-                    stream = key.fileobj
-                    fd = stream.fileno()
-                    try:
-                        chunk = os.read(fd, PIPE_READ_CHUNK_BYTES)
-                    except BlockingIOError:
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        if time.monotonic() >= deadline:
+                            timed_out = True
+                            break
                         continue
-                    except OSError:
-                        chunk = b""
-                    if not chunk:
-                        sel.unregister(stream)
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
-                        continue
-                    if key.data == "out":
-                        if _append_bounded(out_buf, chunk, cap):
-                            out_trunc = True
-                    else:
-                        if _append_bounded(err_buf, chunk, cap):
-                            err_trunc = True
-
-            if not timed_out:
-                remaining = max(0.0, deadline - time.monotonic())
-                try:
-                    proc.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-
-            if timed_out:
-                _terminate_process_tree(proc)
-                # Best-effort non-blocking drain of any bytes already buffered before kill.
-                for key in list(sel.get_map().values()):
-                    stream = key.fileobj
-                    fd = stream.fileno()
-                    for _ in range(8):
+                    for key, _mask in events:
+                        stream = key.fileobj
+                        fd = stream.fileno()
                         try:
                             chunk = os.read(fd, PIPE_READ_CHUNK_BYTES)
-                        except (BlockingIOError, OSError):
-                            break
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            chunk = b""
                         if not chunk:
-                            break
+                            sel.unregister(stream)
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                            continue
                         if key.data == "out":
                             if _append_bounded(out_buf, chunk, cap):
                                 out_trunc = True
                         else:
                             if _append_bounded(err_buf, chunk, cap):
                                 err_trunc = True
-        finally:
-            for key in list(sel.get_map().values()):
+
+                if not timed_out:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        proc.wait(timeout=remaining)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+
+                if timed_out:
+                    _terminate_process_tree(proc)
+                    # Best-effort non-blocking drain of any bytes already buffered before kill.
+                    for key in list(sel.get_map().values()):
+                        stream = key.fileobj
+                        fd = stream.fileno()
+                        for _ in range(8):
+                            try:
+                                chunk = os.read(fd, PIPE_READ_CHUNK_BYTES)
+                            except (BlockingIOError, OSError):
+                                break
+                            if not chunk:
+                                break
+                            if key.data == "out":
+                                if _append_bounded(out_buf, chunk, cap):
+                                    out_trunc = True
+                            else:
+                                if _append_bounded(err_buf, chunk, cap):
+                                    err_trunc = True
+            finally:
+                for key in list(sel.get_map().values()):
+                    try:
+                        sel.unregister(key.fileobj)
+                    except Exception:
+                        pass
+                sel.close()
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                if proc.poll() is None:
+                    _terminate_process_tree(proc)
+        else:
+            trunc_flags = {"out": False, "err": False}
+
+            def _drain_stream(stream, buf: bytearray, flag_key: str) -> None:
                 try:
-                    sel.unregister(key.fileobj)
-                except Exception:
+                    while True:
+                        chunk = stream.read(PIPE_READ_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        if _append_bounded(buf, chunk, cap):
+                            trunc_flags[flag_key] = True
+                except OSError:
                     pass
-            sel.close()
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
+                finally:
                     try:
                         stream.close()
                     except OSError:
                         pass
-            if proc.poll() is None:
-                _terminate_process_tree(proc)
-    else:
-        trunc_flags = {"out": False, "err": False}
 
-        def _drain_stream(stream, buf: bytearray, flag_key: str) -> None:
+            assert proc.stdout is not None and proc.stderr is not None
+            t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_buf, "out"), daemon=True)
+            t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_buf, "err"), daemon=True)
+            t_out.start()
+            t_err.start()
             try:
-                while True:
-                    chunk = stream.read(PIPE_READ_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    if _append_bounded(buf, chunk, cap):
-                        trunc_flags[flag_key] = True
-            except OSError:
-                pass
-            finally:
+                remaining = max(0.0, deadline - time.monotonic())
                 try:
-                    stream.close()
-                except OSError:
-                    pass
-
-        assert proc.stdout is not None and proc.stderr is not None
-        t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_buf, "out"), daemon=True)
-        t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_buf, "err"), daemon=True)
-        t_out.start()
-        t_err.start()
-        try:
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _terminate_process_tree(proc)
-            for thread in (t_out, t_err):
-                rem = max(0.05, deadline - time.monotonic()) if not timed_out else 0.5
-                thread.join(timeout=rem)
-                if thread.is_alive() and not timed_out:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
                     timed_out = True
                     _terminate_process_tree(proc)
-                    thread.join(timeout=0.5)
-        finally:
+                for thread in (t_out, t_err):
+                    rem = max(0.05, deadline - time.monotonic()) if not timed_out else 0.5
+                    thread.join(timeout=rem)
+                    if thread.is_alive() and not timed_out:
+                        timed_out = True
+                        _terminate_process_tree(proc)
+                        thread.join(timeout=0.5)
+            finally:
+                if proc.poll() is None:
+                    _terminate_process_tree(proc)
+            out_trunc = trunc_flags["out"]
+            err_trunc = trunc_flags["err"]
+    finally:
+        if proc is not None:
             if proc.poll() is None:
                 _terminate_process_tree(proc)
-        out_trunc = trunc_flags["out"]
-        err_trunc = trunc_flags["err"]
+            _unregister_active_child(proc)
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+            except (ValueError, OSError):
+                pass
 
     exit_code = -1 if timed_out else int(proc.returncode if proc.returncode is not None else -1)
     stdout = _decode_bounded_utf8(bytes(out_buf), truncated=out_trunc)

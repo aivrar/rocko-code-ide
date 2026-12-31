@@ -109,7 +109,7 @@ _RS_TRAIT_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([A-Za-z_]\w*)\b"
 )
 _RS_IMPL_RE = re.compile(
-    r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z_][\w:<>]*\s+for\s+)?([A-Za-z_]\w*)"
+    r"^\s*(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(?:[A-Za-z_][\w:<>, '\s]*?\s+for\s+)?(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)"
 )
 _RS_FN_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(async\s+)?fn\s+([A-Za-z_]\w*)\b"
@@ -125,8 +125,19 @@ _GO_METHOD_RE = re.compile(
 )
 _GO_FUNC_RE = re.compile(r"^\s*func\s+([A-Za-z_]\w*)\s*(?:\[[^\]]+\])?\s*\(")
 
+_RS_CHAR_LIT_RE = re.compile(r"'(?:\\.[^'\n]*|[^'\\\n])'")
+_JS_DECL_START_RE = re.compile(
+    r"^(?:export\b|declare\b|abstract\b|async\s+function\b|function\b|class\b|interface\b|type\b|const\b|let\b|var\b|enum\b)"
+)
+_RS_DECL_START_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:const\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|type|mod|use|static)\b"
+)
+_GO_DECL_START_RE = re.compile(r"^(?:func|type|var|const|import|package)\b")
 
-def _strip_c_style_comments_and_strings(text: str, *, allow_backtick: bool = True) -> list[str]:
+
+def _strip_c_style_comments_and_strings(
+    text: str, *, allow_backtick: bool = True, rust_mode: bool = False
+) -> list[str]:
     """Replace comments and string contents with spaces while keeping line count & braces intact."""
     out: list[str] = []
     i = 0
@@ -145,6 +156,14 @@ def _strip_c_style_comments_and_strings(text: str, *, allow_backtick: bool = Tru
                 out.append("  ")
                 i += 2
                 state = "block_comment"
+            elif rust_mode and ch == "'":
+                cm = _RS_CHAR_LIT_RE.match(text, i)
+                if cm:
+                    out.append(" " * (cm.end() - cm.start()))
+                    i = cm.end()
+                else:
+                    out.append(ch)
+                    i += 1
             elif ch in ("'", '"') or (allow_backtick and ch == "`"):
                 quote = ch
                 out.append(" ")
@@ -190,27 +209,76 @@ def _strip_c_style_comments_and_strings(text: str, *, allow_backtick: bool = Tru
     return "".join(out).splitlines()
 
 
-def _find_brace_end_line(clean_lines: list[str], start_idx: int) -> int:
+def _last_nonblank_1idx(clean_lines: list[str], start_idx: int, before_idx: int) -> int:
+    for j in range(before_idx - 1, start_idx - 1, -1):
+        if clean_lines[j].strip():
+            return j + 1
+    return start_idx + 1
+
+
+def _find_brace_end_line(
+    clean_lines: list[str],
+    start_idx: int,
+    *,
+    after_paren: bool = False,
+    start_col: int = 0,
+    decl_re: re.Pattern[str] | None = None,
+) -> int:
     """Find the 1-indexed closing brace line for a block starting at or shortly after start_idx."""
     depth = 0
     opened = False
+    paren_depth = 0
+    saw_paren = False
+    seen_arrow = False
+    params_closed_idx = start_idx
     n = len(clean_lines)
-    # Look for opening brace within declaration header (up to 4 lines).
+
     for idx in range(start_idx, n):
         line = clean_lines[idx]
-        if not opened and idx > start_idx + 4:
-            return start_idx + 1
-        for ch in line:
-            if ch == "{":
-                depth += 1
-                opened = True
-            elif ch == "}":
-                if opened:
+        if not opened:
+            if idx > start_idx:
+                in_params = paren_depth > 0
+                if not in_params:
+                    if decl_re is not None and decl_re.match(line):
+                        return _last_nonblank_1idx(clean_lines, start_idx, idx)
+                    if idx > params_closed_idx + 4:
+                        return start_idx + 1
+                elif idx > start_idx + 24:
+                    return start_idx + 1
+
+        seg = line[start_col:] if idx == start_idx and start_col > 0 else line
+        j = 0
+        seg_len = len(seg)
+        while j < seg_len:
+            ch = seg[j]
+            if not opened:
+                if ch == "=" and j + 1 < seg_len and seg[j + 1] == ">":
+                    seen_arrow = True
+                    j += 2
+                    continue
+                if ch == "(":
+                    paren_depth += 1
+                    saw_paren = True
+                elif ch == ")":
+                    if paren_depth > 0:
+                        paren_depth -= 1
+                        if paren_depth == 0:
+                            params_closed_idx = idx
+                elif ch == "{":
+                    can_open = (saw_paren and paren_depth == 0) if after_paren else (paren_depth == 0 or seen_arrow)
+                    if can_open:
+                        depth = 1
+                        opened = True
+                elif ch == ";" and paren_depth == 0 and (not after_paren or saw_paren):
+                    return idx + 1
+            else:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
                     depth -= 1
                     if depth <= 0:
                         return idx + 1
-        if not opened and ";" in line:
-            return idx + 1
+            j += 1
     return start_idx + 1
 
 
@@ -281,6 +349,17 @@ def _outline_python(text: str, rel_path: str) -> tuple[list[dict[str, Any]], str
                     }
                 )
                 visit_body(node.body, "function", node.name)
+            elif isinstance(node, ast.If):
+                visit_body(node.body, parent_kind, parent_name)
+                visit_body(node.orelse, parent_kind, parent_name)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                visit_body(node.body, parent_kind, parent_name)
+            elif isinstance(node, ast.Try) or (hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)):
+                visit_body(node.body, parent_kind, parent_name)
+                for handler in node.handlers:
+                    visit_body(handler.body, parent_kind, parent_name)
+                visit_body(node.orelse, parent_kind, parent_name)
+                visit_body(node.finalbody, parent_kind, parent_name)
 
     visit_body(tree.body, "", "")
     return symbols, ""
@@ -304,7 +383,7 @@ def _outline_js_ts(text: str) -> list[dict[str, Any]]:
         m = _JS_INTERFACE_RE.match(raw_line)
         if m:
             kw, name = m.group(1), m.group(2)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(clean_lines, idx, start_col=m.end(), decl_re=_JS_DECL_START_RE)
             symbols.append(
                 {
                     "name": name,
@@ -320,7 +399,7 @@ def _outline_js_ts(text: str) -> list[dict[str, Any]]:
         m = _JS_CLASS_RE.match(raw_line)
         if m:
             name = m.group(1)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(clean_lines, idx, start_col=m.end(), decl_re=_JS_DECL_START_RE)
             symbols.append(
                 {
                     "name": name,
@@ -338,7 +417,9 @@ def _outline_js_ts(text: str) -> list[dict[str, Any]]:
         if m:
             is_async = bool(m.group(1))
             name = m.group(2)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(
+                clean_lines, idx, after_paren=True, start_col=m.end(2), decl_re=_JS_DECL_START_RE
+            )
             symbols.append(
                 {
                     "name": name,
@@ -355,7 +436,7 @@ def _outline_js_ts(text: str) -> list[dict[str, Any]]:
         if m:
             name = m.group(1)
             is_async = bool(m.group(2))
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(clean_lines, idx, start_col=m.end(), decl_re=_JS_DECL_START_RE)
             symbols.append(
                 {
                     "name": name,
@@ -371,7 +452,7 @@ def _outline_js_ts(text: str) -> list[dict[str, Any]]:
         m = _JS_EXPORT_CONST_RE.match(raw_line)
         if m:
             name = m.group(1)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(clean_lines, idx, start_col=m.end(), decl_re=_JS_DECL_START_RE)
             symbols.append(
                 {
                     "name": name,
@@ -410,7 +491,9 @@ def _outline_js_ts(text: str) -> list[dict[str, Any]]:
             if m:
                 name = m.group(1)
                 if name not in _JS_CONTROL_WORDS:
-                    end_line = _find_brace_end_line(clean_lines, idx)
+                    end_line = _find_brace_end_line(
+                        clean_lines, idx, after_paren=True, start_col=m.end(1), decl_re=_JS_DECL_START_RE
+                    )
                     symbols.append(
                         {
                             "name": name,
@@ -427,7 +510,7 @@ def _outline_js_ts(text: str) -> list[dict[str, Any]]:
 
 def _outline_rust(text: str) -> list[dict[str, Any]]:
     raw_lines = text.splitlines()
-    clean_lines = _strip_c_style_comments_and_strings(text, allow_backtick=False)
+    clean_lines = _strip_c_style_comments_and_strings(text, allow_backtick=False, rust_mode=True)
     symbols: list[dict[str, Any]] = []
     scope_stack: list[tuple[str, int]] = []
 
@@ -435,13 +518,14 @@ def _outline_rust(text: str) -> list[dict[str, Any]]:
         line_no = idx + 1
         while scope_stack and line_no > scope_stack[-1][1]:
             scope_stack.pop()
-        if not (clean_lines[idx] if idx < len(clean_lines) else "").strip():
+        clean_line = clean_lines[idx] if idx < len(clean_lines) else ""
+        if not clean_line.strip():
             continue
 
         m = _RS_TYPE_RE.match(raw_line)
         if m:
             kw, name = m.group(1), m.group(2)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(clean_lines, idx, start_col=m.end(), decl_re=_RS_DECL_START_RE)
             symbols.append(
                 {
                     "name": name,
@@ -457,7 +541,7 @@ def _outline_rust(text: str) -> list[dict[str, Any]]:
         m = _RS_TRAIT_RE.match(raw_line)
         if m:
             name = m.group(1)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(clean_lines, idx, start_col=m.end(), decl_re=_RS_DECL_START_RE)
             symbols.append(
                 {
                     "name": name,
@@ -471,10 +555,10 @@ def _outline_rust(text: str) -> list[dict[str, Any]]:
             scope_stack.append((name, end_line))
             continue
 
-        m = _RS_IMPL_RE.match(raw_line)
+        m = _RS_IMPL_RE.match(clean_line)
         if m:
             name = m.group(1)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(clean_lines, idx, start_col=m.end(), decl_re=_RS_DECL_START_RE)
             scope_stack.append((name, end_line))
             continue
 
@@ -482,7 +566,9 @@ def _outline_rust(text: str) -> list[dict[str, Any]]:
         if m:
             is_async = bool(m.group(1))
             name = m.group(2)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(
+                clean_lines, idx, after_paren=True, start_col=m.end(2), decl_re=_RS_DECL_START_RE
+            )
             parent = scope_stack[-1][0] if scope_stack else ""
             kind = "method" if parent else ("async_function" if is_async else "function")
             symbols.append(
@@ -527,7 +613,7 @@ def _outline_go(text: str) -> list[dict[str, Any]]:
         m = _GO_STRUCT_RE.match(raw_line)
         if m:
             name = m.group(1)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(clean_lines, idx, start_col=m.end(), decl_re=_GO_DECL_START_RE)
             symbols.append(
                 {
                     "name": name,
@@ -543,7 +629,7 @@ def _outline_go(text: str) -> list[dict[str, Any]]:
         m = _GO_IFACE_RE.match(raw_line)
         if m:
             name = m.group(1)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(clean_lines, idx, start_col=m.end(), decl_re=_GO_DECL_START_RE)
             symbols.append(
                 {
                     "name": name,
@@ -559,7 +645,9 @@ def _outline_go(text: str) -> list[dict[str, Any]]:
         m = _GO_METHOD_RE.match(raw_line)
         if m:
             recv, name = m.group(1), m.group(2)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(
+                clean_lines, idx, after_paren=True, start_col=m.end(2), decl_re=_GO_DECL_START_RE
+            )
             symbols.append(
                 {
                     "name": name,
@@ -575,7 +663,9 @@ def _outline_go(text: str) -> list[dict[str, Any]]:
         m = _GO_FUNC_RE.match(raw_line)
         if m:
             name = m.group(1)
-            end_line = _find_brace_end_line(clean_lines, idx)
+            end_line = _find_brace_end_line(
+                clean_lines, idx, after_paren=True, start_col=m.end(1), decl_re=_GO_DECL_START_RE
+            )
             symbols.append(
                 {
                     "name": name,

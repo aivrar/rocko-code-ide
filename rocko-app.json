@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-code-ide",
   "name": "Rocko Code IDE",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "VS Code-inspired co-driven codebase workspace for humans and Agent Rocko orchestrators and workers, with symbol outline, read-only refactor preview, and optional Stage 2 OpenVSCode Power Pack status.",
   "tier": 2,
   "uses_rocko_components": [],

@@ -2,8 +2,8 @@
   "schema_version": 1,
   "app_id": "rocko-code-ide",
   "name": "Rocko Code IDE",
-  "version": "0.1.4",
-  "description": "VS Code-inspired co-driven codebase workspace for humans and Agent Rocko orchestrators and workers, with optional Stage 2 OpenVSCode Power Pack status.",
+  "version": "0.1.5",
+  "description": "VS Code-inspired co-driven codebase workspace for humans and Agent Rocko orchestrators and workers, with symbol outline, read-only refactor preview, and optional Stage 2 OpenVSCode Power Pack status.",
   "tier": 2,
   "uses_rocko_components": [],
   "isolate_from_shared": true,
@@ -1644,6 +1644,212 @@
               "diff_preview": {
                 "type": "string"
               }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "symbol_outline",
+      "description": "Extract a read-only structured symbol outline (classes, functions, methods, interfaces, exports, CSS rules, JSON keys) with line ranges.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "max_symbols": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
+          "kinds": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "string",
+              "enum": [
+                "class",
+                "function",
+                "async_function",
+                "method",
+                "interface",
+                "export",
+                "css_rule",
+                "json_key"
+              ]
+            }
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "rel_path"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "rel_path": { "type": "string" },
+          "language": { "type": "string" },
+          "parser": { "type": "string" },
+          "symbols": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "class",
+                    "function",
+                    "async_function",
+                    "method",
+                    "interface",
+                    "export",
+                    "css_rule",
+                    "json_key"
+                  ]
+                },
+                "line": { "type": "integer" },
+                "end_line": { "type": "integer" },
+                "parent": { "type": "string" },
+                "detail": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "total": { "type": "integer" },
+          "truncated": { "type": "boolean" },
+          "parse_warning": { "type": "string" },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "status": { "type": "integer" },
+              "current_revision": { "type": "integer" },
+              "current_sha256": { "type": "string" },
+              "diff_preview": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "refactor_preview",
+      "description": "Strictly read-only multi-file exact or regex search-and-replace preview returning matched files, replacement counts, and unified diff previews.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "workspace.read"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "replacement": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "whole_word": {
+            "type": "boolean"
+          },
+          "glob": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "rel_path": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "max_files": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "max_diff_chars": {
+            "type": "integer",
+            "minimum": 256,
+            "maximum": 24000
+          },
+          "actor": {
+            "type": "string",
+            "maxLength": 80
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "query",
+          "replacement"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "read_only": { "type": "boolean" },
+          "query": { "type": "string" },
+          "replacement": { "type": "string" },
+          "regex": { "type": "boolean" },
+          "case_sensitive": { "type": "boolean" },
+          "whole_word": { "type": "boolean" },
+          "files_scanned": { "type": "integer" },
+          "matched_files": { "type": "integer" },
+          "total_replacements": { "type": "integer" },
+          "truncated": { "type": "boolean" },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "rel_path": { "type": "string" },
+                "content_sha256": { "type": "string" },
+                "replacements": { "type": "integer" },
+                "diff": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "status": { "type": "integer" },
+              "current_revision": { "type": "integer" },
+              "current_sha256": { "type": "string" },
+              "diff_preview": { "type": "string" }
             },
             "additionalProperties": false
           }

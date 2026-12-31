@@ -1,4 +1,4 @@
-"""Implementation and dispatcher for all 14 Rocko Code IDE backend tools."""
+"""Implementation and dispatcher for all 16 Rocko Code IDE backend tools."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
+    from .code_intel import SYMBOL_KINDS, extract_symbol_outline, preview_refactor
     from .runner import (
         check_diagnostics,
         get_git_status,
@@ -38,6 +39,7 @@ try:
         validate_workspace_root,
     )
 except ImportError:
+    from code_intel import SYMBOL_KINDS, extract_symbol_outline, preview_refactor
     from runner import (
         check_diagnostics,
         get_git_status,
@@ -1127,6 +1129,86 @@ def tool_vscode_server_status(
     return probe_vscode_server_status(data_dir, read_only=store.read_only)
 
 
+def tool_symbol_outline(
+    args: dict[str, Any], store: IdeStore, data_dir: Path, default_actor: str
+) -> dict:
+    _check_allowed_keys(args, {"rel_path", "max_symbols", "kinds", "actor"})
+    raw_rel = _req_str(args, "rel_path", max_length=500)
+    max_symbols = _opt_int(args, "max_symbols", 200, minimum=1, maximum=500) or 200
+    _resolve_actor(args, default_actor)
+
+    raw_kinds = args.get("kinds")
+    kinds: list[str] | None = None
+    if raw_kinds is not None:
+        if not isinstance(raw_kinds, list) or len(raw_kinds) > 16:
+            raise IdeError(
+                "input.invalid_kinds",
+                "'kinds' must be a list of at most 16 symbol kind strings.",
+                status=400,
+            )
+        kinds = []
+        for item in raw_kinds:
+            if not isinstance(item, str) or item not in SYMBOL_KINDS:
+                raise IdeError(
+                    "input.invalid_kinds",
+                    f"Unsupported symbol kind: {item!r}.",
+                    status=400,
+                )
+            kinds.append(item)
+
+    _ws, root = _require_active_workspace(store)
+    return extract_symbol_outline(
+        root,
+        raw_rel,
+        max_symbols=max_symbols,
+        kinds=kinds,
+    )
+
+
+def tool_refactor_preview(
+    args: dict[str, Any], store: IdeStore, data_dir: Path, default_actor: str
+) -> dict:
+    _check_allowed_keys(
+        args,
+        {
+            "query",
+            "replacement",
+            "regex",
+            "case_sensitive",
+            "whole_word",
+            "glob",
+            "rel_path",
+            "max_files",
+            "max_diff_chars",
+            "actor",
+        },
+    )
+    query = _req_str(args, "query", max_length=500)
+    replacement = _req_str(args, "replacement", max_length=2000, allow_empty=True)
+    regex = _opt_bool(args, "regex", False)
+    case_sensitive = _opt_bool(args, "case_sensitive", True)
+    whole_word = _opt_bool(args, "whole_word", False)
+    glob = _opt_str(args, "glob", "", max_length=200) or None
+    rel_path = _opt_str(args, "rel_path", "", max_length=500)
+    max_files = _opt_int(args, "max_files", 25, minimum=1, maximum=100) or 25
+    max_diff_chars = _opt_int(args, "max_diff_chars", 12000, minimum=256, maximum=24000) or 12000
+    _resolve_actor(args, default_actor)
+
+    _ws, root = _require_active_workspace(store)
+    return preview_refactor(
+        workspace_root=root,
+        query=query,
+        replacement=replacement,
+        regex=regex,
+        case_sensitive=case_sensitive,
+        whole_word=whole_word,
+        glob=glob,
+        rel_path=rel_path,
+        max_files=max_files,
+        max_diff_chars=max_diff_chars,
+    )
+
+
 ToolFn = Callable[[dict[str, Any], IdeStore, Path, str], dict]
 
 TOOL_HANDLERS: dict[str, ToolFn] = {
@@ -1144,6 +1226,8 @@ TOOL_HANDLERS: dict[str, ToolFn] = {
     "command_run": tool_command_run,
     "ide_session_state": tool_ide_session_state,
     "vscode_server_status": tool_vscode_server_status,
+    "symbol_outline": tool_symbol_outline,
+    "refactor_preview": tool_refactor_preview,
 }
 
 
@@ -1156,6 +1240,8 @@ READ_ONLY_TOOLS = frozenset(
         "git_status",
         "diagnostics_check",
         "vscode_server_status",
+        "symbol_outline",
+        "refactor_preview",
     }
 )
 
@@ -1208,6 +1294,7 @@ def dispatch_tool(
                     status=403,
                 )
 
+        read_only = read_only or clean_tool in {"symbol_outline", "refactor_preview"}
         resolved_data = resolve_data_dir(data_dir, create=not read_only)
         store = IdeStore(resolved_data, read_only=read_only)
         actor = (

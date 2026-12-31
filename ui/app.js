@@ -54,6 +54,17 @@ const state = {
   searchCase: false,
   searchMeta: '',
 
+  outlinePath: null,
+  outlineSymbols: [],
+  outlineParser: '',
+  outlineWarning: '',
+  outlineFilter: '',
+
+  refactorRegex: false,
+  refactorCase: true,
+  refactorWord: false,
+  refactorPreview: null,
+
   gitStatus: null,
   diagnostics: [],
   powerpack: null,
@@ -310,6 +321,8 @@ function setActiveView(viewId) {
   if (viewId === 'search' && dom.searchQuery) {
     dom.searchQuery.focus();
     dom.searchQuery.select();
+  } else if (viewId === 'outline' && state.connected && state.activeWorkspace) {
+    refreshSymbolOutline();
   } else if (viewId === 'git' && state.connected && state.activeWorkspace) {
     refreshGitStatus();
   } else if (viewId === 'powerpack' && state.connected) {
@@ -433,6 +446,12 @@ function switchWorkspaceContext(nextWs, { discardCurrentDirty = false, notifySta
   state.gitStatus = null;
   state.searchResults = [];
   state.searchMeta = '';
+  state.outlinePath = null;
+  state.outlineSymbols = [];
+  state.outlineParser = '';
+  state.outlineWarning = '';
+  state.refactorPreview = null;
+  dom.refactorSummary.textContent = 'Strictly read-only \u00b7 never writes disk';
   state.recentFiles = [];
 
   if (nextWsPath && state.stashedDirtyTabs.has(nextWsPath)) {
@@ -1666,6 +1685,222 @@ async function refreshPowerpackStatus() {
   }
 }
 
+let outlineRequest = 0;
+
+async function refreshSymbolOutline(relPath = '') {
+  const request = ++outlineRequest;
+  const targetWsPath = activeWorkspacePath();
+  const targetWsEpoch = state.workspaceEpoch;
+  const clean = normalizeRelPath(relPath || activeTab()?.relPath || '');
+  state.outlinePath = clean || null;
+  state.outlineSymbols = [];
+  state.outlineParser = '';
+  state.outlineWarning = '';
+  renderOutlinePanel();
+  if (!targetWsPath || !clean) return;
+  try {
+    const res = await callTool('symbol_outline', { rel_path: clean, max_symbols: 250 });
+    if (request !== outlineRequest || !isCurrentWorkspace(targetWsPath, targetWsEpoch)) return;
+    state.outlinePath = res.rel_path || clean;
+    state.outlineSymbols = Array.isArray(res.symbols) ? res.symbols : [];
+    state.outlineParser = String(res.parser || '');
+    state.outlineWarning = String(res.parse_warning || '');
+    renderOutlinePanel();
+  } catch (err) {
+    if (request !== outlineRequest || !isCurrentWorkspace(targetWsPath, targetWsEpoch)) return;
+    state.outlinePath = clean;
+    state.outlineSymbols = [];
+    state.outlineWarning = err.message;
+    renderOutlinePanel();
+  }
+}
+
+async function runRefactorPreview(event) {
+  if (event) event.preventDefault();
+  const targetWsPath = activeWorkspacePath();
+  const targetWsEpoch = state.workspaceEpoch;
+  if (!targetWsPath) {
+    showToast('Open a workspace before previewing refactors.', 'warn');
+    return;
+  }
+  const query = dom.refactorQuery.value;
+  if (!query) {
+    showToast('Enter a search pattern to preview.', 'warn');
+    dom.refactorQuery.focus();
+    return;
+  }
+  const payload = {
+    query,
+    replacement: dom.refactorReplacement.value,
+    regex: state.refactorRegex,
+    case_sensitive: state.refactorCase,
+    whole_word: state.refactorWord,
+    max_files: 30,
+  };
+  const glob = dom.refactorGlob.value.trim();
+  const subPath = dom.refactorPath.value.trim();
+  if (glob) payload.glob = glob;
+  if (subPath) payload.rel_path = subPath;
+
+  dom.btnRefactorPreview.disabled = true;
+  dom.refactorSummary.textContent = 'Scanning workspace (read-only)...';
+  try {
+    const res = await callTool('refactor_preview', payload);
+    if (!isCurrentWorkspace(targetWsPath, targetWsEpoch)) return;
+    state.refactorPreview = res;
+    renderRefactorPreview();
+    showToast(
+      `Refactor preview: ${res.total_replacements || 0} change(s) across ${res.matched_files || 0} file(s) (read-only)`,
+      'ok'
+    );
+  } catch (err) {
+    if (!isCurrentWorkspace(targetWsPath, targetWsEpoch)) return;
+    state.refactorPreview = null;
+    dom.refactorSummary.textContent = `Preview failed: ${err.message}`;
+    renderRefactorPreview();
+    showToast(`Refactor preview failed: ${err.message}`, 'error');
+  } finally {
+    dom.btnRefactorPreview.disabled = false;
+  }
+}
+
+const OUTLINE_KIND_TAG = {
+  class: 'CLS',
+  function: 'FN',
+  async_function: 'AFN',
+  method: 'MTH',
+  interface: 'INT',
+  export: 'EXP',
+  css_rule: 'CSS',
+  json_key: 'KEY',
+};
+
+function renderOutlinePanel() {
+  if (!dom.outlineList) return;
+  const tab = activeTab();
+  const targetPath = state.outlinePath || tab?.relPath || '';
+  if (!targetPath) {
+    dom.outlineCount.textContent = '0';
+    dom.outlineFileLabel.textContent = 'Open a file to inspect symbols';
+    setChildren(dom.outlineList, [
+      createEl('div', { className: 'empty-hint', text: 'No active file selected.' }),
+    ]);
+    return;
+  }
+  dom.outlineFileLabel.textContent = state.outlineParser
+    ? `${targetPath} · ${state.outlineParser}`
+    : targetPath;
+
+  const filter = state.outlineFilter.trim().toLowerCase();
+  const filtered = state.outlineSymbols.filter((sym) => {
+    if (!filter) return true;
+    const hay = `${sym.name} ${sym.kind} ${sym.parent || ''}`.toLowerCase();
+    return hay.includes(filter);
+  });
+  dom.outlineCount.textContent = String(filtered.length);
+
+  if (filtered.length === 0) {
+    const msg = state.outlineWarning
+      ? state.outlineWarning
+      : state.outlineSymbols.length === 0
+        ? 'No symbols extracted for this file.'
+        : 'No symbols match filter.';
+    setChildren(dom.outlineList, [createEl('div', { className: 'empty-hint', text: msg })]);
+    return;
+  }
+
+  const rows = filtered.map((sym) => {
+    const lineRange = sym.end_line && sym.end_line > sym.line
+      ? `L${sym.line}-${sym.end_line}`
+      : `L${sym.line}`;
+    const mainNodes = [
+      createEl('span', {
+        className: `outline-kind outline-kind-${sym.kind}`,
+        text: OUTLINE_KIND_TAG[sym.kind] || sym.kind.slice(0, 3).toUpperCase(),
+      }),
+      createEl('span', { className: 'outline-name', text: sym.name }),
+    ];
+    if (sym.parent) {
+      mainNodes.push(createEl('span', { className: 'outline-parent', text: `@${sym.parent}` }));
+    }
+    return createEl(
+      'div',
+      {
+        className: 'outline-row',
+        title: sym.detail || `${sym.kind} ${sym.name} (${lineRange})`,
+        onClick: () => {
+          if (activeTab()?.relPath === targetPath) {
+            jumpToLine(sym.line, 1);
+          } else {
+            openFile(targetPath, { line: sym.line, col: 1 });
+          }
+        },
+      },
+      [
+        createEl('div', { className: 'outline-row-main' }, mainNodes),
+        createEl('span', { className: 'outline-lines', text: lineRange }),
+      ]
+    );
+  });
+  setChildren(dom.outlineList, rows);
+}
+
+function renderRefactorPreview() {
+  if (!dom.refactorResults) return;
+  const preview = state.refactorPreview;
+  if (!preview) {
+    setChildren(dom.refactorResults, [
+      createEl('div', {
+        className: 'empty-hint',
+        text: 'Enter Find & Replace to preview diffs safely before patching.',
+      }),
+    ]);
+    return;
+  }
+  const files = Array.isArray(preview.files) ? preview.files : [];
+  dom.refactorSummary.textContent =
+    `${preview.matched_files || 0} file(s) · ${preview.total_replacements || 0} replacement(s) · scanned ${preview.files_scanned || 0}${preview.truncated ? ' (truncated)' : ''}`;
+
+  if (files.length === 0) {
+    setChildren(dom.refactorResults, [
+      createEl('div', { className: 'empty-hint', text: 'Zero matches found in scope.' }),
+    ]);
+    return;
+  }
+
+  const rows = files.map((item) =>
+    createEl('div', { className: 'refactor-hit' }, [
+      createEl('div', { className: 'refactor-hit-head' }, [
+        createEl('span', {
+          className: 'refactor-hit-path',
+          text: item.rel_path,
+          title: item.rel_path,
+          onClick: () => openFile(item.rel_path),
+        }),
+        createEl('span', { className: 'refactor-count', text: `${item.replacements}x` }),
+      ]),
+      createEl('div', { className: 'refactor-hit-actions' }, [
+        createEl('span', {
+          className: 'meta-pill',
+          text: item.content_sha256 ? `sha:${shortSha(item.content_sha256)}` : '',
+        }),
+        createEl('button', {
+          className: 'mini-action-btn',
+          type: 'button',
+          text: 'Preview Diff',
+          onClick: () =>
+            openCustomDiff(
+              `Refactor Preview (read-only): ${item.rel_path}`,
+              item.rel_path,
+              item.diff || ''
+            ),
+        }),
+      ]),
+    ])
+  );
+  setChildren(dom.refactorResults, rows);
+}
+
 /* ==================== Rendering ==================== */
 
 function renderWorkspaceControls() {
@@ -1842,6 +2077,9 @@ function buildTreeRow(node, depth, showFullPath) {
 }
 
 function renderTabs() {
+  if (state.activeView === 'outline' && state.connected && state.outlinePath !== (activeTab()?.relPath || null)) {
+    refreshSymbolOutline();
+  }
   const nodes = state.tabOrder
     .map((relPath) => state.tabs.get(relPath))
     .filter(Boolean)
@@ -2537,6 +2775,8 @@ function renderAll() {
   renderTabs();
   renderEditorArea();
   renderSearchResults();
+  renderOutlinePanel();
+  renderRefactorPreview();
   renderGitPanel();
   renderProblems();
   renderCoDriveBanner();
@@ -2874,6 +3114,11 @@ function bindDom() {
     'btn-open-ws-cancel', 'tree-filter-input', 'file-tree',
     'search-meta', 'search-form', 'search-query', 'btn-search-regex',
     'btn-search-case', 'search-glob', 'search-path', 'search-results',
+    'outline-count', 'btn-refresh-outline', 'outline-file-label', 'outline-filter',
+    'outline-list', 'refactor-form', 'refactor-query', 'btn-refactor-regex',
+    'btn-refactor-case', 'btn-refactor-word', 'refactor-replacement',
+    'refactor-glob', 'refactor-path', 'btn-refactor-preview',
+    'refactor-summary', 'refactor-results',
     'btn-refresh-git', 'git-branch-name', 'git-sync-counts', 'git-content',
     'btn-diag-active', 'btn-diag-workspace', 'problems-sidebar-list',
     'btn-clear-activity', 'codrive-rev-label', 'btn-toggle-autosync',
@@ -2985,6 +3230,25 @@ function attachEvents() {
   dom.btnSearchCase.addEventListener('click', () => {
     state.searchCase = !state.searchCase;
     dom.btnSearchCase.classList.toggle('active', state.searchCase);
+  });
+
+  dom.btnRefreshOutline.addEventListener('click', () => refreshSymbolOutline());
+  dom.outlineFilter.addEventListener('input', () => {
+    state.outlineFilter = dom.outlineFilter.value;
+    renderOutlinePanel();
+  });
+  dom.refactorForm.addEventListener('submit', runRefactorPreview);
+  dom.btnRefactorRegex.addEventListener('click', () => {
+    state.refactorRegex = !state.refactorRegex;
+    dom.btnRefactorRegex.classList.toggle('active', state.refactorRegex);
+  });
+  dom.btnRefactorCase.addEventListener('click', () => {
+    state.refactorCase = !state.refactorCase;
+    dom.btnRefactorCase.classList.toggle('active', state.refactorCase);
+  });
+  dom.btnRefactorWord.addEventListener('click', () => {
+    state.refactorWord = !state.refactorWord;
+    dom.btnRefactorWord.classList.toggle('active', state.refactorWord);
   });
 
   dom.btnRefreshGit.addEventListener('click', refreshGitStatus);

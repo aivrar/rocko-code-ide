@@ -110,7 +110,14 @@ class IdeStore:
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         if write and self.read_only:
             raise IdeError("store.read_only", "IDE state store is read-only for this call.", status=403)
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        database = str(self.db_path)
+        if self.read_only:
+            database = self.db_path.absolute().as_uri() + "?mode=ro"
+            # Avoid creating WAL/SHM files on a checkpointed database. With an
+            # active writer SQLite must consult its WAL for the latest state.
+            if not self.db_path.with_name(self.db_path.name + "-wal").exists():
+                database += "&immutable=1"
+        conn = sqlite3.connect(database, uri=self.read_only, timeout=15.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             if self.read_only:

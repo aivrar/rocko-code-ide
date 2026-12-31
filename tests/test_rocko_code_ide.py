@@ -65,6 +65,8 @@ EXPECTED_TOOLS = {
     "command_run",
     "ide_session_state",
     "vscode_server_status",
+    "symbol_outline",
+    "refactor_preview",
 }
 
 
@@ -123,7 +125,7 @@ class TestManifestAndStaticContracts(unittest.TestCase):
         self.assertEqual(m["schema_version"], 1)
         self.assertEqual(m["app_id"], "rocko-code-ide")
         self.assertEqual(m["name"], "Rocko Code IDE")
-        self.assertEqual(m["version"], "0.1.4")
+        self.assertEqual(m["version"], "0.1.5")
         self.assertEqual(m["tier"], 2)
         self.assertEqual(m["uses_rocko_components"], [])
         self.assertIs(m["isolate_from_shared"], True)
@@ -145,9 +147,9 @@ class TestManifestAndStaticContracts(unittest.TestCase):
         self.assertEqual(m["resources"]["min_vram_mb"], 0)
         self.assertEqual(m["resources"]["max_timeout_seconds"], 600)
 
-    def test_manifest_all_14_tools_and_closed_schemas(self) -> None:
+    def test_manifest_all_16_tools_and_closed_schemas(self) -> None:
         tool_names = [t["name"] for t in self.manifest["tools"]]
-        self.assertEqual(len(tool_names), 14)
+        self.assertEqual(len(tool_names), 16)
         self.assertEqual(set(tool_names), EXPECTED_TOOLS)
 
         top_perms = set(self.manifest["permissions"])
@@ -227,7 +229,7 @@ class TestManifestAndStaticContracts(unittest.TestCase):
             invoked_tools.issubset(EXPECTED_TOOLS),
             f"UI invokes unknown tools: {invoked_tools - EXPECTED_TOOLS}",
         )
-        self.assertEqual(invoked_tools, EXPECTED_TOOLS, "All 14 backend tools should be wired into ui/app.js")
+        self.assertEqual(invoked_tools, EXPECTED_TOOLS, "All 16 backend tools should be wired into ui/app.js")
 
     def test_no_shell_true_and_docs_and_license(self) -> None:
         for py_file in SRC_DIR.glob("*.py"):

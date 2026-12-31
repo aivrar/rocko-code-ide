@@ -17,6 +17,8 @@ Always pass an informative `actor` string (for example `"master-rocko"`, `"backe
 | `git_status` | None | None | None | None | No |
 | `ide_session_state` (`action: "get"`) | None | None | None | None | No |
 | `vscode_server_status` | None | None | None | None | No |
+| `symbol_outline` | None | None | None | None | No |
+| `refactor_preview` | None | None | None | None | No |
 | `code_search` | None | None | None | Appends entry | No |
 | `diagnostics_check` | None | None | None | Appends entry | No |
 | `git_action` (`action: "diff_file"`) | None | None | None | Appends entry (with diff) | No |
@@ -39,6 +41,8 @@ Always pass an informative `actor` string (for example `"master-rocko"`, `"backe
 2. **Map the Codebase & Locate Targets**
    - Call `tree_list` (`rel_path`, `depth`, `limit`, `include_hidden`) to survey directories without descending into `.git`, `node_modules`, `.venv`, `__pycache__`, or `.pytest_cache`.
    - Call `code_search` (`query`, `regex`, `case_sensitive`, `glob`, `rel_path`, `max_results`) to jump straight to definitions, call sites, or error strings.
+   - Call `symbol_outline` (`rel_path`, optional `kinds`, `max_symbols`) to inspect classes, functions, async functions, methods, interfaces, exports, CSS rules, and JSON keys with exact `line`/`end_line` ranges without opening tabs or bumping `revision`.
+   - Call `refactor_preview` (`query`, `replacement`, optional `regex`, `case_sensitive`, `whole_word`, `glob`, `rel_path`, `max_files`, `max_diff_chars`) to safely plan multi-file search-and-replace edits with bounded unified diff previews and per-file `content_sha256` before calling `file_patch`. It **never** writes to disk or mutates session state.
 
 3. **Read Before Editing (Capture `content_sha256`)**
    - Call `file_read` (`rel_path`, optional `start_line` / `end_line`, `actor`).
@@ -71,7 +75,7 @@ Always pass an informative `actor` string (for example `"master-rocko"`, `"backe
 - **Orchestrators:** Open the target workspace (`workspace_open`), inspect `git_status` and `tree_list` without touching tabs or `revision`, delegate scoped file groups to workers, and monitor progress through `ide_session_state` (`action: "get"` for `recent_diffs` and `activity`).
 - **Workers:** Scope reads and patches strictly to assigned files, always pass `expected_sha256` on `file_patch`, remember that `file_read`/`file_write`/`file_patch`/`file_manage` bump `revision` (so refresh via `ide_session_state` `action: "get"` before any `expected_revision`-guarded session mutation), and finish with `diagnostics_check` + `command_run`.
 - **Reviewers:**
-  - **Strictly read-only (no disk or session mutations):** `workspace_list`, `tree_list`, `git_status` (including `rel_path` / `staged` diffs), `ide_session_state` (`action: "get"`), and `vscode_server_status`.
+  - **Strictly read-only (no disk or session mutations):** `workspace_list`, `tree_list`, `git_status` (including `rel_path` / `staged` diffs), `ide_session_state` (`action: "get"`), `vscode_server_status`, `symbol_outline`, and `refactor_preview`.
   - **Disk read-only, appends to `activity` only (no tab, diff, or `revision` change):** `code_search`, `diagnostics_check`, and `git_action` (`action: "diff_file"`).
   - **Disk read-only, mutates shared session (`open_tabs`, `active_tab`, `recent_files`, `activity`, `revision`):** `file_read`. Prefer `git_status` / `ide_session_state` (`action: "get"`) when you only need diffs or session state; call `file_read` (with `actor: "reviewer"`) when you need full file contents, keeping in mind it focuses that tab and increments `revision`.
 

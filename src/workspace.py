@@ -366,6 +366,11 @@ def normalize_rel_path(rel_path: str, *, allow_empty: bool = False) -> str:
     for part in parts:
         if part == "..":
             raise IdeError("path.traversal", "Path traversal ('..') is forbidden.", status=403)
+        if os.name == "nt" and (
+            ":" in part or part.endswith((" ", "."))
+            or (os.path.isreserved(part) if hasattr(os.path, "isreserved") else Path(part).is_reserved())
+        ):
+            raise IdeError("path.forbidden", "Reserved Windows path component.", status=403)
         if WINDOWS_DRIVE_RE.match(part):
             raise IdeError("path.forbidden", "Drive prefixes are forbidden in rel_path.", status=403)
 

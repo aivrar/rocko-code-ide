@@ -66,22 +66,20 @@ def _fit_host_budget(result: dict[str, Any], max_bytes: int = MAX_HOST_RESULT_BY
         if _json_byte_len(out) <= max_bytes:
             return out
 
-    # 2. Trim nested diff strings inside ide_session_state recent_diffs/activity before dropping rows.
-    for list_key in ("activity", "recent_diffs"):
+    # 2. Trim nested diff strings inside ide_session_state recent_diffs/activity and refactor_preview files before dropping rows.
+    for list_key in ("activity", "recent_diffs", "files"):
         items = out.get(list_key)
         if isinstance(items, list):
             for cap in (2048, 512, 128, 0):
                 if _json_byte_len(out) <= max_bytes:
                     return out
-                changed = False
                 for item in items:
-                    if isinstance(item, dict) and isinstance(item.get("diff"), str) and len(item["diff"]) > cap:
+                    if isinstance(item, dict) and isinstance(item.get("diff"), str) and len(item["diff"].encode("utf-8")) > cap:
                         item["diff"] = (
                             "" if cap == 0 else _trim_utf8_chars(item["diff"], cap, "\n... [truncated]")
                         )
-                        changed = True
-                if not changed:
-                    break
+                        if list_key == "files" and "truncated" in out:
+                            out["truncated"] = True
 
     # 3. Trim large top-level text fields while preserving schema keys.
     for text_key, suffix in (
@@ -101,10 +99,12 @@ def _fit_host_budget(result: dict[str, Any], max_bytes: int = MAX_HOST_RESULT_BY
             if "truncated" in out and isinstance(out["truncated"], bool):
                 out["truncated"] = True
 
-    # 4. Proportionally trim large lists (entries, results, diagnostics, activity, recent_diffs, git lists).
+    # 4. Proportionally trim large lists (entries, results, symbols, files, diagnostics, activity, recent_diffs, git lists).
     list_priority = (
         "entries",
         "results",
+        "symbols",
+        "files",
         "diagnostics",
         "activity",
         "recent_diffs",
@@ -130,8 +130,12 @@ def _fit_host_budget(result: dict[str, Any], max_bytes: int = MAX_HOST_RESULT_BY
         if new_len == len(seq):
             new_len = len(seq) - 1
         out[largest_key] = seq[:new_len]
-        if largest_key in ("entries", "results") and "total" in out:
+        if largest_key in ("entries", "results", "symbols") and "total" in out:
             out["total"] = len(out[largest_key])
+        if largest_key == "files" and "matched_files" in out:
+            out["matched_files"] = len(out[largest_key])
+            if "total_replacements" in out:
+                out["total_replacements"] = sum(row["replacements"] for row in out["files"])
         if "truncated" in out and isinstance(out["truncated"], bool):
             out["truncated"] = True
 
